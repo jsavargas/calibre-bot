@@ -1630,6 +1630,12 @@ async function dispatchUpdate(update) {
     case 'all':
       await allCommand(chatId, userId, argsText, messageId);
       break;
+    case 'serie':
+      await serieCommand(chatId, userId, argsText);
+      break;
+    case 'se':
+      await seCommand(chatId, userId, argsText);
+      break;
     default:
       logInfo('unknown_command', { chat_id: chatId, user_id: userId, action, text: text.slice(0, 120) });
       break;
@@ -1646,4 +1652,19 @@ export async function handleUpdate(update) {
     // Garantizar que los pasos guardados en bot:events lleguen a Upstash antes de cerrar la función serverless
     await flushEventWrites();
   }
+}
+
+// Comandos de series
+async function serieCommand(chatId, userId, argsText) {
+  const searchText = argsText || '';
+  await replyTracked('serie', chatId, `🔍 Buscando series...${searchText ? ' con: "' + searchText + '"' : ''}`);
+  // TODO: Implementar búsqueda real de series en la base de datos
+  await await replyTracked('serie', chatId, `📚 Serie: ${searchText}\n\nComando /serie <nombre> busca series por nombre.\nUse /se <id> para ver libros de una serie específica.`);
+}
+
+async function seCommand(chatId, userId, argsText) {
+  const seriesId = argsText || '';
+  await replyTracked('se', chatId, `📖 Ver libros de serie...${seriesId ? ' (ID: ' + seriesId + ')' : ''}`);
+  // TODO: Implementar visualización de libros por serie
+  await replyTracked('se', chatId, `📚 Serie ID: ${seriesId}\n\nUse /serie <nombre> para buscar series.\nEl comando /se muestra libros de una serie específica por su ID.`);
 }
