@@ -912,7 +912,7 @@ async function lastCommand(chatId, userId, argText, messageId = null) {
       .map((b) => ({
         messageId: b.message_id,
         titulo: b.titulo || '(sin título)',
-        autor: b.autor || '',
+        autor: b.autor || '(sin autor)',
         calibreId: b.calibre_id !== null && b.calibre_id !== undefined ? Number(b.calibre_id) : 0,
       }));
     stepLog('last', 'last_books_fetched', { chat_id: chatId, found: books.length });
@@ -922,7 +922,7 @@ async function lastCommand(chatId, userId, argText, messageId = null) {
     const MAX = 30;
     for (let i = 0; i < books.length; i += 1) {
       const b = books[i];
-      const candidate = `\n[${i + 1}] 📚 ${b.titulo} /bm${b.messageId}`;
+      const candidate = `\n[${i + 1}] 📚 ${b.autor} - ${b.titulo} /bm${b.messageId}`;
       if (text.length + candidate.length > 3800) {
         text += '\n... (demás libros cortados)';
         break;
