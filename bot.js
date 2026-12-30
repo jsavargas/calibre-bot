@@ -1606,7 +1606,8 @@ async function dispatchUpdate(update) {
       await bmCommand(chatId, userId, numArg);
       break;
     case 'start':
-      await startCommand(chatId, userId);
+    case 'help':
+      await replyTracked(action, chatId, WELCOME_MESSAGE);
       break;
     case 'id':
       await idCommand(chatId, userId, message);
