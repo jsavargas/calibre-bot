@@ -9,21 +9,24 @@ let botInfoPromise = null;
 
 export const WELCOME_MESSAGE =
   '👋 ¡Hola! Bienvenido al bot de gestión de libros 📚\n\n' +
-  'Soy un asistente que te ayuda a organizar y buscar tus libros electrónicos desde Telegram.\n\n' +
+  'Soy tu asistente personal para organizar y descubrir libros electrónicos\n'
+  'directamente desde Telegram.\n\n' +
+  '📖 ¿Qué puedo hacer por ti?\n\n' +
   '🔹 Comandos principales:\n' +
   '• /id — Obtén tu Chat ID y User ID\n' +
   '• /version — Versión actual del bot\n' +
-  '• /count — Cuenta de EPUBs subidos\n' +
-  '• /autor — Elige un autor y /ax<id> para ver sus libros (en tandas)\n' +
-  '• /title <título> — Busca por título\n' +
+  '• /count — Cuenta total de EPUBs subidos\n' +
+  '• /autor — Elige un autor y /ax<id> para ver sus libros\n' +
+  '• /title <título> — Busca un libro por su título\n' +
   '• /all <texto> — Busca por título o autor\n' +
-  '• /bm<id> — Descarga portada y EPUB\n\n' +
+  '• /bm<id> — Descarga la portada y el EPUB de un libro\n\n' +
   '🛡️ Comandos de administrador:\n' +
-  '• /addgroup — Agrega este bot a un grupo\n' +
+  '• /addgroup — Agrega el bot a un grupo de Telegram\n' +
   '• /delgroup — Elimina al bot de un grupo\n' +
   '• /diag — Ver diagnóstico del sistema\n' +
   '• /events — Ver eventos recientes\n\n' +
-  '💡 ¡Explora los comandos y disfruta de tus libros!';
+  '💡 Consejo: Usa /autor y /title para encontrar rápidamente lo que buscas.\n\n' +
+  '¡Explora y disfruta de tus libros!';
 
 // ---------------------------------------------------------------------------
 // Logging estructurado (1 línea JSON por evento, ideal para Vercel -> Logs)
