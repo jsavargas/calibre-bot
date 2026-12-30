@@ -889,7 +889,7 @@ async function countCommand(chatId, userId) {
 }
 
 
-async function lastCommand(chatId, userId, argText) {
+async function lastCommand(chatId, userId, argText, messageId = null) {
   const t0 = Date.now();
   stepLog('last', 'inicio', { chat_id: chatId, user_id: userId, arg: argText || null });
   try {
@@ -1609,7 +1609,7 @@ async function dispatchUpdate(update) {
       await countCommand(chatId, userId);
       break;
     case 'last':
-      await lastCommand(chatId, userId, argsText);
+      await lastCommand(chatId, userId, argsText, messageId);
       break;
     case 'autor':
       await autorCommand(chatId, userId, argsText);
