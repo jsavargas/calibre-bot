@@ -47,6 +47,10 @@ La escribe el script `upload_upstash.py` (en la carpeta del subidor):
   `fecha`, `chat_id`, `message_id`, `cover_message_id`).
 - `authors` — *Hash* `author_id` → `{ id, nombre, normalizado }` (sin acentos y en minúsculas).
 - `author:<author_id>:books` — *Set* de `message_id` de los libros de ese autor.
+- `title:w:<palabra>` — *Set* de `message_id` cuyo título contiene esa palabra normalizada
+  (minúsculas, sin tildes, `[a-z0-9]+`). Índice invertido usado por `/title` y `/all`.
+- `title:words:all` — *Set* con todas las palabras presentes en `title:w:*` (lo usa el
+  script `index_upstash.py` para reconstruir el índice limpiamente sin `SCAN`).
 - `allowed_groups` — *Set* mantenido por el bot con los `chat_id` de grupos autorizados
   mediante `/addgroup` (lo escriben `/addgroup` y `/delgroup`).
 
@@ -57,7 +61,8 @@ como respaldo) y después el EPUB desde el grupo original (`chat_id`).
 ## Despliegue y activación del webhook
 
 1. **Settings → General** en Vercel:
-   - **Framework Preset**: `Other` (o sin framework; `vercel.json` fija `"framework": null`).
+   - **Framework Preset**: `Other` (o sin framework; `vercel.json` fija `"framework": null`
+     y `maxDuration: 60` para `api/webhook.js`).
    - **Root Directory**: `.` (la raíz de este repo).
    - **Build Command**: sin override (Vercel instala dependencias solo).
 2. En **Settings → Environment Variables** (marca **Production**): `TOKEN`, `ADMIN`
@@ -108,8 +113,10 @@ como respaldo) y después el EPUB desde el grupo original (`chat_id`).
 | `/count` | `ADMIN` o grupo autorizado | Cantidad de libros subidos a Telegram registrados en Upstash. |
 | `/autor` | `ADMIN` o grupo autorizado | Hasta 30 autores aleatorios con sus libros subidos. |
 | `/autor <texto>` | `ADMIN` o grupo autorizado | Filtra autores por texto (sin distinguir acentos ni mayúsculas). |
+| `/title` y `/title <texto>` | `ADMIN` o grupo autorizado | Busca libros por título usando el índice invertido `title:w:*` (ignora tildes y mayúsculas, admite varias palabras en cualquier orden y fragmentos de palabra). Devuelve hasta 30 resultados con su `/bm<message_id>`. Sin texto, muestra 30 libros aleatorios. |
+| `/all` y `/all <texto>` | `ADMIN` o grupo autorizado | Búsqueda combinada por **título o autor** (hasta 30 resultados con `/bm<message_id>`; prioriza coincidencias de título exacta y de autor). Sin texto, muestra 30 libros aleatorios. |
 | `/ax<id>` | `ADMIN` o grupo autorizado | Libros de ese autor (`id` numérico de autor) con su `/bm<message_id>` y el enlace `/tdax<id>`. |
-| `/tdax<id>` | `ADMIN` o grupo autorizado | Descarga todos los libros de ese autor en el chat (envía la portada si existe y el EPUB, hasta 50 libros por comando, siguiendo el orden por título). |
+| `/tdax<id>` y `/tdax<id> <desde>` | `ADMIN` o grupo autorizado | Descarga los libros de ese autor en el chat en **tandas** (portada + EPUB, ordenados por título). En grupos envía **5 libros por tanda** con pausa (~3,15 s entre mensajes) para no superar el límite de ~20 mensajes/minuto de Telegram; en privado envía **20 por tanda**. Si quedan más, el resumen incluye el enlace para continuar (por ejemplo `/tdax123 6`). También admite `/tdax<id>@<bot> <desde>`. |
 | `/bm<id>` | `ADMIN` o grupo autorizado | Copia la portada y el EPUB al chat donde se ejecutó (`id` = `message_id`). |
 
 Requisitos para que `/addgroup` funcione bien en un grupo:
@@ -118,6 +125,17 @@ Requisitos para que `/addgroup` funcione bien en un grupo:
 2. En grupos el bot recibe igualmente todos los comandos que empiezan por `/` aunque
    tenga activado el modo privacidad de BotFather. También acepta el formato con
    mención (`/count@TuBot`, `/autor platon@TuBot`, `/bm123@TuBot`).
+
+### Límites de ritmo de Telegram (flood control)
+
+- Si Telegram responde `429 Too Many Requests` (`retry after N`), el bot **espera
+  `N + 1` segundos y reintenta solo** (tanto en `copyMessage` como en `sendMessage`),
+  registrando un evento `telegram_rate_limit_wait` en `bot:events`. El aviso privado
+  al `ADMIN` solo se envía si el fallo persiste tras los reintentos o no es de ritmo.
+- En grupos Telegram limita a unos **20 mensajes por minuto** por bot aunque sea
+  administrador. Por eso `/tdax` separa los mensajes ~3,15 s en grupos, usa tandas
+  cortas y corta limpio antes del `maxDuration: 60` configurado en `vercel.json`
+  (plan Hobby admite hasta 60 s), dejando el comando exacto para continuar la tanda.
 
 ## Subir libros de prueba desde `library.db` a Upstash
 
@@ -130,7 +148,19 @@ python3 upload_upstash.py 10 --all   # los 10 primeros por orden de message_id
 ```
 
 Es idempotente: volver a ejecutarlo no duplica libros. Solo usa la librería estándar
-de Python.
+de Python. Cada libro que sube también actualiza automáticamente su entrada en el
+índice de títulos (`title:w:<palabra>` y `title:words:all`).
+
+Para construir o reconstruir completo el índice de títulos de todos los libros que ya
+están en `books:ids` de Upstash (por ejemplo después de una primera subida grande o si
+corriges títulos en bloque), ejecuta una vez desde la carpeta del subidor:
+
+```sh
+python3 index_upstash.py
+```
+
+Borra únicamente las claves `title:w:*` listadas en `title:words:all` y vuelve a crearlas
+en unos segundos leyendo `book:<message_id>` desde Upstash.
 
 ## Logs y diagnóstico en Vercel
 

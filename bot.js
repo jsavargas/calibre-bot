@@ -1,6 +1,6 @@
 import { Redis } from '@upstash/redis';
 
-export const BOT_VERSION = '0.0.0018';
+export const BOT_VERSION = '0.0.0020';
 export const AUTHOR_LIMIT = 30;
 export const MAX_REPLY_CHARS = 3800;
 
@@ -12,7 +12,8 @@ export const WELCOME_MESSAGE =
   'Usa /id para obtener el chat ID y tu user ID.\n' +
   'Usa /version para ver la versión.\n' +
   'Usa /count para ver cuántos EPUBs se subieron.\n' +
-  'Usa /autor para elegir un autor y /ax<id> para ver sus libros (/tdax<id> envía todos los del autor, hasta 50).\n' +
+  'Usa /autor para elegir un autor y /ax<id> para ver sus libros (/tdax<id> los envía en tandas respetando el ritmo de Telegram).\n' +
+  'Usa /title <título> para buscar por título y /all <texto> para buscar por título o autor.\n' +
   'Usa /bm<id> para descargar la portada y el EPUB.\n' +
   'Admin: /addgroup (en un grupo), /delgroup, /diag y /events.';
 
@@ -227,6 +228,7 @@ export async function callTelegram(method, payload) {
   const data = await resp.json().catch(() => null);
   if (!resp.ok || !data || data.ok !== true) {
     const desc = data?.description || `HTTP ${resp.status}`;
+    const retryAfter = Number(data?.parameters?.retry_after || 0) || null;
     logError('telegram_api_error', {
       ...ctx,
       duration_ms: Date.now() - started,
@@ -235,21 +237,93 @@ export async function callTelegram(method, payload) {
       description: desc,
       parameters: data?.parameters || undefined,
     });
-    throw new Error(`Telegram ${method}: ${desc}`);
+    const err = new Error(`Telegram ${method}: ${desc}`);
+    err.errorCode = data?.error_code || resp.status;
+    err.retryAfter = retryAfter;
+    throw err;
   }
   return data.result;
 }
 
-export function sendMessage(chatId, text) {
-  return callTelegram('sendMessage', { chat_id: chatId, text });
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function copyMessage(targetChatId, fromChatId, messageId) {
-  return callTelegram('copyMessage', {
-    chat_id: targetChatId,
-    from_chat_id: fromChatId,
-    message_id: messageId,
-  });
+function getRetryAfterSeconds(err) {
+  if (err && Number(err.retryAfter) > 0) return Number(err.retryAfter);
+  const m = /retry after (\d+)/i.exec(err?.message || '');
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * Llama a Telegram y, si recibe 429 (Too Many Requests / retry after N),
+ * espera N segundos (+1 s de margen) y reintenta automáticamente.
+ * Si la espera superaría deadlineMs (presupuesto de tiempo de la función serverless),
+ * aborta con err.deadlineExceeded = true para que el lote termine limpio.
+ */
+async function callTelegramWithRetry(method, payload, opts = {}) {
+  const { command = 'telegram', maxRetries = 3, deadlineMs = null } = opts;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await callTelegram(method, payload);
+    } catch (err) {
+      const retryAfter = getRetryAfterSeconds(err);
+      const isRateLimit = err?.errorCode === 429 || retryAfter !== null;
+      if (!isRateLimit || attempt >= maxRetries) throw err;
+
+      const waitSec = Math.min(Math.max(retryAfter || 3, 1) + 1, 65);
+      const waitMs = waitSec * 1000;
+      if (deadlineMs !== null && Date.now() + waitMs > deadlineMs) {
+        err.deadlineExceeded = true;
+        throw err;
+      }
+
+      stepLog(command, 'telegram_rate_limit_wait', {
+        chat_id: payload?.chat_id,
+        method,
+        retry_after: retryAfter || waitSec,
+        intento: `${attempt + 1}/${maxRetries}`,
+      });
+      await sleep(waitMs);
+    }
+  }
+}
+
+export function sendMessage(chatId, text, opts = {}) {
+  return callTelegramWithRetry('sendMessage', { chat_id: chatId, text }, opts);
+}
+
+function copyMessage(targetChatId, fromChatId, messageId, opts = {}) {
+  return callTelegramWithRetry(
+    'copyMessage',
+    {
+      chat_id: targetChatId,
+      from_chat_id: fromChatId,
+      message_id: messageId,
+    },
+    opts
+  );
+}
+
+/**
+ * Ritmo de envío por chat para evitar el límite de ~20 mensajes/minuto en grupos:
+ * - Grupo/supergrupo (chat_id < 0): 1 mensaje cada ~3,15 s (cada libro = portada + EPUB = 2 mensajes -> ~6,3 s/libro).
+ * - Privado: 1 mensaje cada ~0,55 s.
+ */
+function createChatPacer(chatId) {
+  const isGroup = Number(chatId) < 0;
+  const minGapMs = isGroup ? 3150 : 550;
+  let nextAllowedAt = 0;
+  return {
+    minGapMs,
+    async waitTurn() {
+      const now = Date.now();
+      if (nextAllowedAt > now) {
+        await sleep(nextAllowedAt - now);
+      }
+      nextAllowedAt = Math.max(Date.now(), nextAllowedAt) + minGapMs;
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -364,6 +438,206 @@ export async function authorBooks(authorId) {
   return { name: author.nombre, books };
 }
 
+export const TITLE_WORD_PREFIX = 'title:w:';
+export const TITLE_WORDS_ALL_KEY = 'title:words:all';
+const SEARCH_BOOKS_LIMIT = 30;
+const TITLE_MAX_CANDIDATES = 900;
+
+export function normalizeTitleSearch(value) {
+  return String(value || '')
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase();
+}
+
+export function titleTokens(value) {
+  return [...new Set(normalizeTitleSearch(value).match(/[a-z0-9]+/g) || [])];
+}
+
+async function fetchBooksByMessageIds(mids) {
+  const uniqueIds = [...new Set((mids || []).map((m) => String(m)).filter(Boolean))];
+  if (uniqueIds.length === 0) return [];
+  const raw = await getRedis().mget(...uniqueIds.map((id) => `book:${id}`));
+  const out = [];
+  for (const b of raw || []) {
+    if (b && typeof b === 'object' && b.message_id !== null && b.message_id !== undefined) {
+      out.push({
+        messageId: Number(b.message_id),
+        titulo: b.titulo || '(sin título)',
+        tituloNorm: normalizeTitleSearch(b.titulo || ''),
+        autor: b.autor || '',
+        calibreId: b.calibre_id !== null && b.calibre_id !== undefined ? Number(b.calibre_id) : 0,
+      });
+    }
+  }
+  return out;
+}
+
+function sampleArray(arr, max) {
+  if (!arr || arr.length <= max) return arr || [];
+  const copy = [...arr];
+  for (let i = 0; i < max; i += 1) {
+    const j = i + Math.floor(Math.random() * (copy.length - i));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, max);
+}
+
+async function randomBooks(limit) {
+  const r = getRedis();
+  const res = await r.srandmember('books:ids', limit);
+  const list = Array.isArray(res) ? res : res !== null && res !== undefined ? [res] : [];
+  return fetchBooksByMessageIds(list);
+}
+
+/**
+ * Candidatos de libros por título usando el índice invertido `title:w:{palabra}`:
+ * - Palabras exactas indexadas: SINTER de los 2 Sets más selectivos.
+ * - Si ninguna palabra está como token exacto (búsqueda parcial ej. "lise"): SCAN por prefijo.
+ * Luego verifica en memoria que el título contiene todos los tokens del query.
+ */
+export async function findTitleCandidates(query, maxCandidates = TITLE_MAX_CANDIDATES) {
+  const q = String(query || '').trim();
+  const normQ = normalizeTitleSearch(q).replace(/\s+/g, ' ').trim();
+  const tokens = titleTokens(q);
+  if (!normQ || tokens.length === 0) return randomBooks(maxCandidates);
+
+  const r = getRedis();
+  const p = r.pipeline();
+  for (const t of tokens) p.scard(`${TITLE_WORD_PREFIX}${t}`);
+  const counts = await p.exec();
+  const present = tokens
+    .map((t, i) => ({ t, count: Number(counts[i] || 0) }))
+    .filter((x) => x.count > 0)
+    .sort((a, b) => a.count - b.count);
+
+  let ids = [];
+  if (present.length > 0) {
+    if (present.length === 1 && present[0].count > 15000) {
+      ids = await r.srandmember(`${TITLE_WORD_PREFIX}${present[0].t}`, maxCandidates * 3);
+      ids = Array.isArray(ids) ? ids : [];
+    } else if (present.length >= 2) {
+      const keys2 = present.slice(0, 2).map((x) => `${TITLE_WORD_PREFIX}${x.t}`);
+      const inter = await r.sinter(...keys2);
+      ids = Array.isArray(inter) ? inter : [];
+    } else {
+      const members = await r.smembers(`${TITLE_WORD_PREFIX}${present[0].t}`);
+      ids = Array.isArray(members) ? members : [];
+    }
+  } else {
+    // Fallback por prefijo de palabra (p. ej. /title lise encuentra "lisey")
+    const longest = [...tokens].sort((a, b) => b.length - a.length)[0];
+    if (longest && longest.length >= 3) {
+      const matchedKeys = [];
+      let cursor = '0';
+      for (let i = 0; i < 8; i += 1) {
+        const res = await r.scan(cursor, { match: `${TITLE_WORD_PREFIX}${longest}*`, count: 500 });
+        const nextCursor = Array.isArray(res) ? res[0] : res?.cursor;
+        const batch = (Array.isArray(res) ? res[1] : res?.keys) || [];
+        matchedKeys.push(...batch.filter((k) => k !== TITLE_WORDS_ALL_KEY));
+        cursor = String(nextCursor ?? '0');
+        if (cursor === '0' || matchedKeys.length >= 15) break;
+      }
+      if (matchedKeys.length === 1) {
+        ids = await r.smembers(matchedKeys[0]);
+        ids = Array.isArray(ids) ? ids : [];
+      } else if (matchedKeys.length > 1) {
+        const uni = await r.sunion(...matchedKeys);
+        ids = Array.isArray(uni) ? uni : [];
+      }
+    }
+  }
+
+  const sampleIds = sampleArray(ids, maxCandidates);
+  const books = await fetchBooksByMessageIds(sampleIds);
+  return books
+    .filter((b) => tokens.every((t) => b.tituloNorm.includes(t)))
+    .map((b) => ({ ...b, exactPhrase: normQ.length > 0 && b.tituloNorm.includes(normQ) }));
+}
+
+function sortByTitleThenAuthor(a, b) {
+  if (a.exactPhrase !== b.exactPhrase) return a.exactPhrase ? -1 : 1;
+  if (a.tituloNorm < b.tituloNorm) return -1;
+  if (a.tituloNorm > b.tituloNorm) return 1;
+  return a.messageId - b.messageId;
+}
+
+export async function searchBooksByTitle(query, limit = SEARCH_BOOKS_LIMIT) {
+  const candidates = await findTitleCandidates(query, TITLE_MAX_CANDIDATES);
+  return candidates.sort(sortByTitleThenAuthor).slice(0, limit);
+}
+
+export async function searchBooksAll(query, limit = SEARCH_BOOKS_LIMIT) {
+  const q = String(query || '').trim();
+  if (!q) return randomBooks(limit);
+
+  const tokens = titleTokens(q);
+  const normQ = normalizeTitleSearch(q).replace(/\s+/g, ' ').trim();
+  const r = getRedis();
+
+  const titlePart = findTitleCandidates(q, TITLE_MAX_CANDIDATES).then((list) => list.slice(0, 120));
+
+  const authorPart = (async () => {
+    if (tokens.length === 0) return [];
+    // Tokens con contenido (longitud >= 3) para no emparejar cualquier apellido por "la" o "de"
+    const authorTokens = tokens.filter((t) => t.length >= 3);
+    const filterTokens = authorTokens.length > 0 ? authorTokens : tokens;
+    const all = (await r.hgetall('authors')) || {};
+    const matchedAuthors = Object.values(all)
+      .filter((a) => a && typeof a === 'object' && filterTokens.some((t) => String(a.normalizado || '').includes(t)))
+      .sort((a, b) => (a.normalizado < b.normalizado ? -1 : a.normalizado > b.normalizado ? 1 : 0))
+      .slice(0, 5);
+    if (matchedAuthors.length === 0) return [];
+
+    const p = r.pipeline();
+    for (const a of matchedAuthors) p.srandmember(`author:${a.id}:books`, 25);
+    const lists = await p.exec();
+    const mids = new Set();
+    for (const l of lists || []) {
+      const arr = Array.isArray(l) ? l : l !== null && l !== undefined ? [l] : [];
+      for (const m of arr) mids.add(String(m));
+    }
+    return fetchBooksByMessageIds([...mids]);
+  })();
+
+  const [titleBooks, authorBooks] = await Promise.all([titlePart, authorPart]);
+  const map = new Map();
+
+  for (const b of titleBooks) {
+    map.set(b.messageId, { ...b, score: b.exactPhrase ? 4 : 3 });
+  }
+  for (const b of authorBooks) {
+    const titleHit = tokens.length > 0 && tokens.every((t) => b.tituloNorm.includes(t));
+    const score = 2 + (titleHit ? 2 : 0);
+    const prev = map.get(b.messageId);
+    if (prev) {
+      prev.score = Math.max(prev.score, score + 1);
+      if (titleHit) prev.exactPhrase = prev.exactPhrase || normQ.length > 0 && b.tituloNorm.includes(normQ);
+    } else {
+      map.set(b.messageId, { ...b, score, exactPhrase: false });
+    }
+  }
+
+  return [...map.values()]
+    .sort((a, b) => (b.score - a.score) || sortByTitleThenAuthor(a, b))
+    .slice(0, limit);
+}
+
+export function formatBookResults(header, books) {
+  let text = header;
+  for (let i = 0; i < books.length; i += 1) {
+    const b = books[i];
+    const autorTxt = b.autor ? ` - ${b.autor}` : '';
+    const candidate = `\n[${i + 1}] 📚 ${b.titulo}${autorTxt} /bm${b.messageId}`;
+    if (text.length + candidate.length > MAX_REPLY_CHARS) {
+      text += '\n... (escribe más palabras para afinar la búsqueda)';
+      break;
+    }
+    text += candidate;
+  }
+  return text;
+}
+
 // ---------------------------------------------------------------------------
 // Formato de respuestas
 // ---------------------------------------------------------------------------
@@ -383,7 +657,7 @@ export function formatAuthorList(header, authors) {
 }
 
 export function formatAuthorBooks(authorId, name, books) {
-  let text = `📚 ${name}\nDescargar todo: /tdax${authorId}\n`;
+  let text = `📚 ${name}\nDescargar en tandas: /tdax${authorId}\n`;
   for (let i = 0; i < books.length; i += 1) {
     const book = books[i];
     const titulo = book.titulo || '(sin título)';
@@ -438,6 +712,12 @@ function describeStep(command, step) {
     copy_epub_inicio: `Copiando EPUB del libro a Telegram (copyMessage)`,
     libro_sin_origen: `El libro no tiene origen de Telegram registrado; se omite`,
     copy_error_sigo: `Error al copiar un libro; se continúa con los demás`,
+    redis_title_index_inicio: `Buscando en el índice de títulos de Upstash (title:w:*)`,
+    redis_title_search_ok: `Búsqueda por título en Upstash completada`,
+    redis_all_search_inicio: `Buscando en Upstash por título y por autor (/all)`,
+    redis_all_search_ok: `Búsqueda combinada /all en Upstash completada`,
+    telegram_rate_limit_wait: `Telegram aplicó límite de ritmo (429); esperando el retry_after indicado para reintentar solo`,
+    tdax_tanda_pausa_tiempo: `Tanda de /tdax pausada para no superar el tiempo máximo de Vercel`,
   };
   return map[step] || `/${command}: paso ${step}`;
 }
@@ -540,7 +820,7 @@ async function replyTracked(command, chatId, text, extra = {}) {
   const adminId = getAdminId();
   stepLog(command, 'telegram_sendMessage_inicio', { chat_id: chatId, chars: text.length, ...extra });
   try {
-    const sent = await sendMessage(chatId, text);
+    const sent = await sendMessage(chatId, text, { command, maxRetries: 2, deadlineMs: Date.now() + 45_000 });
     stepLog(command, 'telegram_sendMessage_ok', {
       chat_id: chatId,
       sent_message_id: sent?.message_id,
@@ -627,6 +907,60 @@ async function autorCommand(chatId, userId, query) {
   }
 }
 
+async function titleCommand(chatId, userId, query) {
+  const t0 = Date.now();
+  const q = (query || '').trim();
+  stepLog('title', 'inicio', { chat_id: chatId, user_id: userId, query: q || null });
+  try {
+    stepLog('title', 'redis_title_index_inicio', { chat_id: chatId, tokens: titleTokens(q) });
+    const books = await searchBooksByTitle(q, SEARCH_BOOKS_LIMIT);
+    stepLog('title', 'redis_title_search_ok', {
+      chat_id: chatId,
+      found: books.length,
+      random: !q,
+      ms: Date.now() - t0,
+    });
+    if (books.length === 0) {
+      await replyTracked('title', chatId, q ? `No se encontraron resultados para '${q}'.` : 'No se encontraron resultados.');
+      return;
+    }
+    const header = q
+      ? `Seleccione un libro para descargar (${q}):\n`
+      : 'Seleccione un libro aleatorio para descargar:\n';
+    await replyTracked('title', chatId, formatBookResults(header, books));
+  } catch (err) {
+    stepLog('title', 'error', { chat_id: chatId, query: q }, err);
+    await replyTracked('title', chatId, 'No pude buscar libros por título.');
+  }
+}
+
+async function allCommand(chatId, userId, query) {
+  const t0 = Date.now();
+  const q = (query || '').trim();
+  stepLog('all', 'inicio', { chat_id: chatId, user_id: userId, query: q || null });
+  try {
+    stepLog('all', 'redis_all_search_inicio', { chat_id: chatId, tokens: titleTokens(q) });
+    const books = await searchBooksAll(q, SEARCH_BOOKS_LIMIT);
+    stepLog('all', 'redis_all_search_ok', {
+      chat_id: chatId,
+      found: books.length,
+      random: !q,
+      ms: Date.now() - t0,
+    });
+    if (books.length === 0) {
+      await replyTracked('all', chatId, q ? `No se encontraron resultados para '${q}'.` : 'No se encontraron resultados.');
+      return;
+    }
+    const header = q
+      ? `Seleccione un libro para descargar (${q}):\n`
+      : 'Seleccione un libro aleatorio para descargar:\n';
+    await replyTracked('all', chatId, formatBookResults(header, books));
+  } catch (err) {
+    stepLog('all', 'error', { chat_id: chatId, query: q }, err);
+    await replyTracked('all', chatId, 'No pude hacer la búsqueda.');
+  }
+}
+
 async function axCommand(chatId, userId, authorId) {
   const t0 = Date.now();
   stepLog('ax', 'inicio', { chat_id: chatId, user_id: userId, author_id: authorId });
@@ -646,10 +980,11 @@ async function axCommand(chatId, userId, authorId) {
   }
 }
 
-async function sendBookCopy(chatId, userId, book, command) {
+async function sendBookCopy(chatId, userId, book, command, pacer = null, deadlineMs = null) {
   const { chatId: groupChatId, messageId: storedId, titulo } = book;
   const coverId = book.coverMessageId || (storedId > 1 ? storedId - 1 : null);
   let coverOk = false;
+  const tgOpts = { command, maxRetries: 3, deadlineMs };
 
   stepLog(command, 'datos_libro_ok', {
     chat_id: chatId,
@@ -661,23 +996,34 @@ async function sendBookCopy(chatId, userId, book, command) {
 
   if (coverId) {
     try {
+      if (pacer) await pacer.waitTurn();
       stepLog(command, 'copy_cover_inicio', { chat_id: chatId, cover_id: coverId });
-      await copyMessage(chatId, groupChatId, coverId);
+      await copyMessage(chatId, groupChatId, coverId, tgOpts);
       coverOk = true;
       stepLog(command, 'copy_cover_ok', { chat_id: chatId, cover_id: coverId });
     } catch (err) {
+      if (err?.deadlineExceeded) throw err;
       stepLog(command, 'copy_cover_error_sigo_con_epub', { chat_id: chatId, cover_id: coverId }, err);
     }
   }
 
+  if (pacer) await pacer.waitTurn();
   stepLog(command, 'copy_epub_inicio', { chat_id: chatId, message_id: storedId });
-  await copyMessage(chatId, groupChatId, storedId);
+  await copyMessage(chatId, groupChatId, storedId, tgOpts);
   return { coverOk };
 }
 
-async function tdaxCommand(chatId, userId, authorId) {
+async function tdaxCommand(chatId, userId, authorId, desdeArg = 1) {
   const t0 = Date.now();
-  stepLog('tdax', 'inicio', { chat_id: chatId, user_id: userId, author_id: authorId });
+  const desde = Number.isInteger(desdeArg) && desdeArg > 0 ? desdeArg : 1;
+  const isGroup = Number(chatId) < 0;
+  // Telegram limita a ~20 mensajes/minuto por grupo (portada+EPUB = 2 mensajes por libro).
+  // Con maxDuration=60s en Vercel enviamos tandas de 5 en grupos (~32 s) y 20 en privado (~22 s),
+  // y además cortamos limpio si el tiempo total supera el presupuesto de seguridad.
+  const maxBatch = isGroup ? 5 : 20;
+  const timeBudgetMs = 44_000;
+  const deadlineMs = t0 + timeBudgetMs;
+  stepLog('tdax', 'inicio', { chat_id: chatId, user_id: userId, author_id: authorId, desde, max_batch: maxBatch });
 
   let name;
   let books;
@@ -700,32 +1046,81 @@ async function tdaxCommand(chatId, userId, authorId) {
   }
 
   const total = books.length;
-  const maxSend = 50;
-  const toSend = books.slice(0, maxSend);
-  await replyTracked('tdax', chatId, `Enviando ${toSend.length} libro(s) de ${name}${total > maxSend ? ` (se limitó a ${maxSend} de ${total})` : ''}...`);
+  const startIdx = desde - 1;
+  if (startIdx >= total) {
+    await replyTracked(
+      'tdax',
+      chatId,
+      `${name} tiene ${total} libro(s) en total y ya no quedan más a partir del nº ${desde}.\nPara empezar de nuevo: /tdax${authorId}`
+    );
+    return;
+  }
 
+  const toSend = books.slice(startIdx, startIdx + maxBatch);
+  await replyTracked(
+    'tdax',
+    chatId,
+    `Enviando ${toSend.length} libro(s) de ${name} (${startIdx + 1} al ${startIdx + toSend.length} de ${total}).` +
+      (isGroup ? '\nEn grupos envío con pausa entre mensajes para respetar el límite de Telegram; tardo ~30 segundos.' : '')
+  );
+
+  const pacer = createChatPacer(chatId);
   let sent = 0;
   let failed = 0;
+  let processed = 0;
+  let stoppedEarly = false;
+
   for (const b of toSend) {
+    if (Date.now() > deadlineMs - 7_000) {
+      stoppedEarly = true;
+      break;
+    }
     try {
       const book = await findBookByMessageId(b.messageId);
       if (!book || book.messageId === null || book.chatId === null) {
         stepLog('tdax', 'libro_sin_origen', { chat_id: chatId, message_id: b.messageId, title: b.titulo });
         failed += 1;
+        processed += 1;
         continue;
       }
-      await sendBookCopy(chatId, userId, book, 'tdax');
+      await sendBookCopy(chatId, userId, book, 'tdax', pacer, deadlineMs);
       sent += 1;
-      // Pequeña pausa para no saturar la API de Telegram
-      await new Promise((r) => setTimeout(r, 350));
+      processed += 1;
     } catch (err) {
+      if (err?.deadlineExceeded) {
+        stoppedEarly = true;
+        stepLog('tdax', 'tdax_tanda_pausa_tiempo', {
+          chat_id: chatId,
+          message_id: b.messageId,
+          title: b.titulo,
+          msg: 'Tanda pausada para no agotar el tiempo máximo de Vercel; se indica enlace para continuar',
+        });
+        break;
+      }
       failed += 1;
+      processed += 1;
       stepLog('tdax', 'copy_error_sigo', { chat_id: chatId, message_id: b.messageId, title: b.titulo }, err);
     }
   }
 
-  stepLog('tdax', 'fin_ok', { chat_id: chatId, author_id: authorId, sent, failed, total: toSend.length, ms_total: Date.now() - t0 });
-  await replyTracked('tdax', chatId, `Listo: ${sent} libro(s) enviado(s) de ${name}${failed ? `, ${failed} con error` : ''}.`);
+  const nextDesde = startIdx + processed + 1;
+  const remaining = nextDesde <= total ? total - nextDesde + 1 : 0;
+  let resumen = `Listo: ${sent} libro(s) enviado(s) de ${name}${failed ? `, ${failed} con error` : ''}.`;
+  if (remaining > 0) {
+    if (stoppedEarly) resumen += '\n⏱️ Tanda pausada a tiempo para respetar los límites de Telegram.';
+    resumen += `\nQuedan ${remaining} libro(s). Para continuar: /tdax${authorId} ${nextDesde}`;
+  }
+
+  stepLog('tdax', 'fin_ok', {
+    chat_id: chatId,
+    author_id: authorId,
+    desde,
+    sent,
+    failed,
+    restantes: remaining,
+    ms_total: Date.now() - t0,
+  });
+  await replyTracked('tdax', chatId, resumen);
 }
 
 async function bmCommand(chatId, userId, messageId) {
@@ -759,7 +1154,7 @@ async function bmCommand(chatId, userId, messageId) {
   if (coverId) {
     try {
       stepLog('bm', 'copy_cover_inicio', { chat_id: chatId, cover_id: coverId });
-      await copyMessage(chatId, groupChatId, coverId);
+      await copyMessage(chatId, groupChatId, coverId, { command: 'bm', maxRetries: 2, deadlineMs: Date.now() + 40_000 });
       coverOk = true;
       stepLog('bm', 'copy_cover_ok', { chat_id: chatId, cover_id: coverId });
     } catch (err) {
@@ -769,7 +1164,7 @@ async function bmCommand(chatId, userId, messageId) {
 
   try {
     stepLog('bm', 'copy_epub_inicio', { chat_id: chatId, message_id: storedId });
-    await copyMessage(chatId, groupChatId, storedId);
+    await copyMessage(chatId, groupChatId, storedId, { command: 'bm', maxRetries: 3, deadlineMs: Date.now() + 40_000 });
   } catch (err) {
     stepLog('bm', 'copy_epub_error', { chat_id: chatId, source_chat_id: groupChatId, message_id: storedId }, err);
     await replyTracked('bm', chatId, `No pude recuperar el libro de Telegram: ${err.message}`);
@@ -1050,6 +1445,7 @@ async function dispatchUpdate(update) {
   } else if (tdaxMatch) {
     action = 'tdax';
     numArg = Number(tdaxMatch[1]);
+    argsText = text.slice(tdaxMatch[0].length).trim();
   } else if (bmMatch) {
     action = 'bm';
     numArg = Number(bmMatch[1]);
@@ -1142,9 +1538,12 @@ async function dispatchUpdate(update) {
     case 'ax':
       await axCommand(chatId, userId, numArg);
       break;
-    case 'tdax':
-      await tdaxCommand(chatId, userId, numArg);
+    case 'tdax': {
+      const desdeNum = Number.parseInt(String(argsText || '').trim().split(/\s+/)[0], 10);
+      const desde = Number.isInteger(desdeNum) && desdeNum > 0 ? desdeNum : 1;
+      await tdaxCommand(chatId, userId, numArg, desde);
       break;
+    }
     case 'bm':
       await bmCommand(chatId, userId, numArg);
       break;
@@ -1162,6 +1561,12 @@ async function dispatchUpdate(update) {
       break;
     case 'autor':
       await autorCommand(chatId, userId, argsText);
+      break;
+    case 'title':
+      await titleCommand(chatId, userId, argsText);
+      break;
+    case 'all':
+      await allCommand(chatId, userId, argsText);
       break;
     default:
       logInfo('unknown_command', { chat_id: chatId, user_id: userId, action, text: text.slice(0, 120) });
