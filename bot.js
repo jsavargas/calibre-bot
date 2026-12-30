@@ -1656,15 +1656,93 @@ export async function handleUpdate(update) {
 
 // Comandos de series
 async function serieCommand(chatId, userId, argsText) {
-  const searchText = argsText || '';
-  await replyTracked('serie', chatId, `🔍 Buscando series...${searchText ? ' con: "' + searchText + '"' : ''}`);
-  // TODO: Implementar búsqueda real de series en la base de datos
-  await await replyTracked('serie', chatId, `📚 Serie: ${searchText}\n\nComando /serie <nombre> busca series por nombre.\nUse /se <id> para ver libros de una serie específica.`);
+  const r = getRedis();
+  
+  try {
+    // Obtener todos los IDs de libros
+    const allIds = await r.smembers('books:ids');
+    
+    // Collect all series from books
+    const seriesMap = new Map(); // serie -> Set of book IDs
+    
+    for (const bookId of allIds) {
+      const bookData = await r.hget(`book:${bookId}`, 'serie');
+      const titulo = await r.hget(`book:${bookId}`, 'titulo') || 'Sin título';
+      if (bookData && bookData.trim()) {
+        const serieName = bookData.trim();
+        if (!seriesMap.has(serieName)) {
+          seriesMap.set(serieName, []);
+        }
+        seriesMap.get(serieName).push({ id: bookId, titulo });
+      }
+    }
+    
+    // Convertir a array y seleccionar máximo 30 al azar
+    const seriesArray = Array.from(seriesMap.entries());
+    
+    // Si hay más de 30 series, seleccionar 30 al azar
+    if (seriesArray.length > 30) {
+      // Barajar y tomar las primeras 30
+      for (let i = seriesArray.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [seriesArray[i], seriesArray[j]] = [seriesArray[j], seriesArray[i]];
+      }
+      seriesArray.length = 30;
+    }
+    
+    // Formatear respuesta
+    let response = '📚 Series al azar (máximo 30):\n\n';
+    
+    seriesArray.forEach(([serieName, books], index) => {
+      response += `${index + 1}. ${serieName}\n`;
+      // Mostrar hasta 2 libros por serie para no saturar
+      const displayBooks = books.slice(0, 2).map(b => `   • /bm${b.id} ${b.titulo}`).join('\n');
+      if (displayBooks) {
+        response += displayBooks + '\n';
+      }
+    });
+    
+    response += `\nTotal de series en la base: ${seriesArray.length}`;
+    
+    await replyTracked('serie', chatId, response);
+    
+  } catch (err) {
+    console.error('Error en serieCommand:', err);
+    await replyTracked('serie', chatId, `❌ Error al mostrar series al azar: ${err.message}`);
+  }
 }
 
 async function seCommand(chatId, userId, argsText) {
-  const seriesId = argsText || '';
-  await replyTracked('se', chatId, `📖 Ver libros de serie...${seriesId ? ' (ID: ' + seriesId + ')' : ''}`);
-  // TODO: Implementar visualización de libros por serie
-  await replyTracked('se', chatId, `📚 Serie ID: ${seriesId}\n\nUse /serie <nombre> para buscar series.\nEl comando /se muestra libros de una serie específica por su ID.`);
+  const seriesFilter = argsText || '';
+  const r = getRedis();
+  
+  try {
+    const allIds = await r.smembers('books:ids');
+    const matchingBooks = [];
+    
+    // Buscar libros que tengan la serie especificada
+    for (const bookId of allIds) {
+      const bookData = await r.hget(`book:${bookId}`, 'serie');
+      const titulo = await r.hget(`book:${bookId}`, 'titulo') || 'Sin título';
+      if (bookData) {
+        // Si hay un filtro de serie, verificar coincidencia exacta o parcial
+        if (!seriesFilter || bookData.toLowerCase().includes(seriesFilter.toLowerCase())) {
+          matchingBooks.push({ id: bookId, titulo });
+        }
+      }
+    }
+    
+    // Limitar resultados
+    const limitedBooks = matchingBooks.slice(0, 10);
+    
+    if (limitedBooks.length > 0) {
+      const booksListText = limitedBooks.map((b, i) => `• ${b.titulo} /bm${b.id}`).join('\n');
+      await replyTracked('se', chatId, `📖 Libros de serie "${seriesFilter || 'buscada'}" (mostrando hasta 10):\n${booksListText}\n\nTotal: ${matchingBooks.length} libros`);
+    } else {
+      await replyTracked('se', chatId, `� No se encontraron libros para la serie "${seriesFilter}"`);
+    }
+  } catch (err) {
+    console.error('Error en seCommand:', err);
+    await replyTracked('se', chatId, `❌ Error al buscar libros de serie: ${err.message}`);
+  }
 }
