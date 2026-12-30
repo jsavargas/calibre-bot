@@ -1,122 +1,126 @@
 # calibre-bot
 
-Bot de Telegram de administración para buscar y descargar los EPUBs subidos a un
-grupo de Telegram, escrito en **Node.js** y preparado para correr en **Vercel**
-(webhook serverless + Postgres). También puede ejecutarse en local por polling.
+Bot de Telegram para buscar y descargar EPUBs subidos a un grupo de Telegram,
+escrito en **Node.js** y desplegado en **Vercel** (función serverless en
+`/api/webhook`) leyendo los enlaces desde **Upstash Redis**. También puede
+ejecutarse en local por polling (`npm start`).
 
-Es un proyecto independiente del subidor (`upload`, en Python), que se encargará
-de poblar la base de datos Postgres en la nube más adelante.
+Es independiente del subidor (`upload`, en Python), que envía los EPUBs a Telegram
+y publica sus referencias en Upstash Redis.
 
 ## Archivos
 
-- `bot.js`: toda la lógica del bot (comandos, Postgres y llamadas HTTP a la API de
-  Telegram, sin frameworks de bot externos). Usa `fetch` nativo de Node.js.
-- `api/webhook.js`: función serverless nativa de Vercel. Vercel la publica
-  automáticamente en `https://<tu-proyecto>.vercel.app/api/webhook`:
-  - `POST`: recibe los updates de Telegram (valida `WEBHOOK_SECRET` si existe).
-  - `GET`: healthcheck JSON (`{"ok": true, ...}`).
-- `index.js`: arranque local por polling (`npm start`), solo para desarrollo.
-- `package.json`: define `"type": "module"`, Node `24.x` y la única dependencia (`pg`).
-- `vercel.json` y `public/index.html`: hacen que Vercel publique como estático solo
-  lo de `public/`, evitando que `bot.js` o `schema.sql` se sirvan como archivos públicos.
-- `schema.sql`: tablas Postgres que lee el bot (`books`, `autores`, `libros_autores`).
-- `.env.example`: variables de entorno (`TOKEN` y `ADMIN`).
+- `bot.js`: lógica de comandos, consultas a Upstash Redis y llamadas HTTP a la API
+  de Telegram (`fetch` nativo, sin frameworks de bot).
+- `api/webhook.js`: función serverless de Vercel (`export default { fetch }`).
+  - `GET`: healthcheck JSON (`{"ok":true,"service":"calibre-bot","version":...}`).
+  - `POST`: recibe updates de Telegram (valida `WEBHOOK_SECRET` si está definida).
+- `scripts/poll.mjs`: runner local por polling (`npm start`).
+- `package.json`: `"type": "module"`, Node `24.x` y única dependencia (`@upstash/redis`).
+- `vercel.json` y `public/index.html`: publican como estático únicamente `public/`
+  (así `bot.js` no queda accesible por HTTP) y fijan `framework: null`.
+- `.env.example`: solo `TOKEN` y `ADMIN`.
 
-## Variables de entorno
+> **No pongas `index.js`, `server.js` ni `app.js` en la raíz del repo.** Vercel los
+> detecta como servidor HTTP único montado en `/`, ignora `api/webhook.js` y exige
+> que ese archivo tenga `export default` de servidor (si no, falla con
+> `Invalid export found in module "/var/task/index.mjs"`). Por eso el polling
+> local vive en `scripts/poll.mjs`.
 
-Las dos variables de `.env.example` que creas tú son:
+## Variables de entorno (en Vercel → Production)
 
-| Variable | Obligatoria | Uso |
+| Variable | Obligatoria | Origen / Uso |
 | --- | --- | --- |
 | `TOKEN` | Sí | Token del bot de Telegram (`@BotFather`). |
 | `ADMIN` | Sí | User ID numérico de Telegram autorizado a usar los comandos. |
+| `KV_REST_API_URL` / `KV_REST_API_TOKEN` | Sí* | Las inyecta automáticamente al conectar Upstash a Vercel (*también acepta `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN`). |
+| `WEBHOOK_SECRET` | Opcional (recomendada) | Si existe, exige la cabecera `X-Telegram-Bot-Api-Secret-Token` con ese valor (si no, devuelve `401`). |
 
-Además:
+Después de crear o cambiar variables en Vercel hay que hacer **Redeploy**.
 
-- **`DATABASE_URL` (o `POSTGRES_URL`)**: cadena de conexión Postgres. Si conectas
-  Neon/Supabase desde el Marketplace de Vercel, Vercel suele inyectarla
-  automáticamente (`DATABASE_URL` o `POSTGRES_URL`); si no, créala a mano en
-  **Settings → Environment Variables**.
-- **`WEBHOOK_SECRET`** (opcional, recomendada): contraseña compartida con Telegram.
-  El webhook rechaza con `401` cualquier `POST` que no traiga la cabecera
-  `X-Telegram-Bot-Api-Secret-Token` con ese valor.
+## Estructura en Upstash Redis
 
-## Base de datos Postgres
+La escribe el script `upload_upstash.py` (en la carpeta del subidor):
 
-Ejecuta `schema.sql` una vez en tu base de datos Postgres (con `psql "$DATABASE_URL" -f schema.sql`
-o pegándolo en el SQL Editor de Neon/Supabase).
+- `books:ids` — *Set* con los `message_id` de los EPUBs subidos a Telegram (`estado='ok'`).
+- `book:<message_id>` — JSON del libro (`calibre_id`, `titulo`, `autor`, `serie`,
+  `fecha`, `chat_id`, `message_id`, `cover_message_id`).
+- `authors` — *Hash* `author_id` → `{ id, nombre, normalizado }` (sin acentos y en minúsculas).
+- `author:<author_id>:books` — *Set* de `message_id` de los libros de ese autor.
 
-> La parte de `upload` que poblará estas tablas en la nube se hará después. Hasta
-> entonces, las consultas (`/count`, `/autor`, `/ax`, `/bm`) funcionarán pero verán
-> la BD vacía.
+Los `/bm<message_id>` no suben archivos a Vercel: el bot usa `copyMessage` contra la
+API de Telegram, copiando primero la portada (`cover_message_id`, o `message_id - 1`
+como respaldo) y después el EPUB desde el grupo original (`chat_id`).
 
-## Despliegue en Vercel
+## Despliegue y activación del webhook
 
-No necesita `pyproject.toml` ni `requirements.txt`: al no haber archivos Python en
-este repo, Vercel compila `api/webhook.js` directamente con su runtime de Node.js
-(`nodejs24.x`). Está comprobado con `vercel build` de Vercel CLI `69.10.0`.
-
-1. En Vercel: **Add New → Project** e importa `jsavargas/calibre-bot`.
-   - **Framework Preset**: `Other` (o `Node.js`).
+1. **Settings → General** en Vercel:
+   - **Framework Preset**: `Other` (o sin framework; `vercel.json` fija `"framework": null`).
    - **Root Directory**: `.` (la raíz de este repo).
-2. En **Settings → Environment Variables** (marca **Production**) comprueba que
-   estén creadas:
-   - `TOKEN`
-   - `ADMIN`
-   - `DATABASE_URL` (o `POSTGRES_URL` si te la creó la integración)
-   - `WEBHOOK_SECRET` (si la vas a usar)
-3. Despliega (si acabas de añadir variables, haz **Redeploy** tras guardarlas).
-   Abre `https://<tu-proyecto>.vercel.app/api/webhook` en el navegador: debe
-   responder JSON `{"ok":true,"service":"calibre-bot","version":"0.0.0012"}`.
-4. Registra el webhook en Telegram (sustituye `<TOKEN>` y `<TU-PROYECTO>`):
+   - **Build Command**: sin override (Vercel instala dependencias solo).
+2. En **Settings → Environment Variables** (marca **Production**): `TOKEN`, `ADMIN`
+   y las de Upstash (`KV_REST_API_URL` y `KV_REST_API_TOKEN` las crea la integración).
+   Opcionalmente `WEBHOOK_SECRET`.
+3. Haz **Redeploy**. Comprueba en el navegador:
+   `https://<tu-proyecto>.vercel.app/api/webhook` → debe responder JSON con
+   `"ok":true` y la versión actual (no un `500`).
+4. Registra el webhook en Telegram (sustituye `<TOKEN>`; usa `secret_token` solo si
+   definiste `WEBHOOK_SECRET` en Vercel):
 
    ```sh
-   # Con WEBHOOK_SECRET (recomendado):
+   # Con WEBHOOK_SECRET:
    curl "https://api.telegram.org/bot<TOKEN>/setWebhook" \
-     -d "url=https://<TU-PROYECTO>.vercel.app/api/webhook" \
+     -d "url=https://<tu-proyecto>.vercel.app/api/webhook" \
      -d "secret_token=<WEBHOOK_SECRET>"
 
-   # Sin WEBHOOK_SECRET (si no creaste esa variable en Vercel):
-   # curl "https://api.telegram.org/bot<TOKEN>/setWebhook" \
-   #   -d "url=https://<TU-PROYECTO>.vercel.app/api/webhook"
+   # Sin WEBHOOK_SECRET:
+   curl "https://api.telegram.org/bot<TOKEN>/setWebhook" \
+     -d "url=https://<tu-proyecto>.vercel.app/api/webhook"
    ```
 
-5. Comprueba que quedó registrado:
+5. Verifica el registro (sin errores `last_error_message`):
+   `https://api.telegram.org/bot<TOKEN>/getWebhookInfo`
 
-   ```sh
-   curl "https://api.telegram.org/bot<TOKEN>/getWebhookInfo"
-   ```
-
-**Importante:** un bot de Telegram solo recibe mensajes por **polling** o por
-**webhook**, nunca por ambos a la vez con el mismo token. Si tienes un contenedor
-Docker antiguo haciendo polling con el mismo `TOKEN`, detenlo antes de activar el
-webhook, o crea un segundo bot en `@BotFather` para probar Vercel en paralelo.
+> Un mismo token de bot no puede usar polling y webhook a la vez. Si arrancas
+> `npm start` en local, ejecuta `deleteWebhook` y deja de recibir updates en Vercel
+> hasta que vuelvas a llamar a `setWebhook`. Y si tienes un contenedor antiguo de
+> `bot.py` haciendo polling con el mismo token, detenlo.
 
 ## Comandos
 
-Todos requieren ser el usuario `ADMIN`.
+Todos requieren ser el usuario `ADMIN` (otros reciben `No autorizado.`).
 
 | Comando | Resultado |
 | --- | --- |
 | `/start` | Bienvenida y ayuda breve. |
 | `/id` | Chat ID y user ID. |
-| `/version` | Versión del bot (`0.0.0012`). |
-| `/count` | Cantidad de EPUBs subidos (`estado='ok'`). |
-| `/autor` | 30 autores aleatorios con libros subidos. |
+| `/version` | Versión del bot (`0.0.0013`). |
+| `/count` | Cantidad de libros subidos a Telegram registrados en Upstash. |
+| `/autor` | Hasta 30 autores aleatorios con sus libros subidos. |
 | `/autor <texto>` | Filtra autores por texto (sin distinguir acentos ni mayúsculas). |
-| `/ax<id>` | Libros subidos de ese autor con su `/bm<message_id>`. |
-| `/bm<id>` | Copia portada y EPUB desde el grupo al chat actual. |
+| `/ax<id>` | Libros de ese autor (`id` numérico de autor) con su `/bm<message_id>`. |
+| `/bm<id>` | Copia la portada y el EPUB al chat actual (`id` = `message_id`). |
 
-`/bm<id>` funciona directamente en Vercel porque solo hace llamadas a la API de
-Telegram (`copyMessage` sobre mensajes que ya están en la nube de Telegram) y
-consulta el registro del libro en Postgres.
+## Subir libros de prueba desde `library.db` a Upstash
+
+Desde la carpeta del subidor (donde están `data/library.db` y `.upstash`):
+
+```sh
+python3 upload_upstash.py 10         # sube los últimos 10 EPUBs con estado='ok'
+python3 upload_upstash.py 50         # sube 50
+python3 upload_upstash.py 10 --all   # los 10 primeros por orden de message_id
+```
+
+Es idempotente: volver a ejecutarlo no duplica libros. Solo usa la librería estándar
+de Python.
 
 ## Ejecución local (polling)
 
-Solo para probar desde tu ordenador (detiene el webhook de ese token al arrancar):
+Solo para probar en local (desactiva el webhook de ese token al arrancar):
 
 ```sh
 npm install
-# Rellena calibre-bot/.env con TOKEN, ADMIN y DATABASE_URL
+# .env debe contener TOKEN y ADMIN. Las claves de Upstash se leen de
+# las variables de entorno o de ../.upstash automáticamente.
 npm start
 ```

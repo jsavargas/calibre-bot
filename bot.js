@@ -1,11 +1,10 @@
-import pg from 'pg';
+import { Redis } from '@upstash/redis';
 
-export const BOT_VERSION = '0.0.0012';
+export const BOT_VERSION = '0.0.0013';
 export const AUTHOR_LIMIT = 30;
 export const MAX_REPLY_CHARS = 3800;
 
-const { Pool } = pg;
-let pool = null;
+let redis = null;
 
 export const WELCOME_MESSAGE =
   '¡Hola! Bienvenido al bot.\n' +
@@ -16,7 +15,7 @@ export const WELCOME_MESSAGE =
   'Usa /bm<id> para descargar la portada y el EPUB.';
 
 // ---------------------------------------------------------------------------
-// Configuración y base de datos (Postgres en la nube)
+// Configuración y Upstash Redis (HTTP REST, ideal para serverless)
 // ---------------------------------------------------------------------------
 
 export function getAdminId() {
@@ -35,43 +34,26 @@ export function getToken() {
   return token;
 }
 
-export function pgDsn() {
-  return process.env.DATABASE_URL || process.env.POSTGRES_URL || null;
+function redisCredentials() {
+  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+  return { url, token };
 }
 
-function getPool() {
-  if (!pool) {
-    const dsn = pgDsn();
-    if (!dsn) {
-      throw new Error('La variable DATABASE_URL (o POSTGRES_URL) no está definida');
+export function redisConfigured() {
+  const { url, token } = redisCredentials();
+  return Boolean(url && token);
+}
+
+export function getRedis() {
+  if (!redis) {
+    const { url, token } = redisCredentials();
+    if (!url || !token) {
+      throw new Error('Faltan KV_REST_API_URL / KV_REST_API_TOKEN de Upstash Redis');
     }
-    const isLocal = /@(localhost|127\.0\.0\.1)(:|\/)/.test(dsn);
-    pool = new Pool({
-      connectionString: dsn,
-      max: 2,
-      idleTimeoutMillis: 10_000,
-      connectionTimeoutMillis: 10_000,
-      // En la nube ciframos siempre (Neon/Supabase/poolers); en local sin SSL.
-      ssl: isLocal ? false : { rejectUnauthorized: false },
-    });
-    pool.on('error', (err) => {
-      console.error('pg pool error:', err?.message || err);
-    });
+    redis = new Redis({ url, token });
   }
-  return pool;
-}
-
-export async function closeDb() {
-  if (pool) {
-    const p = pool;
-    pool = null;
-    await p.end();
-  }
-}
-
-async function queryRows(sql, params = []) {
-  const result = await getPool().query(sql, params);
-  return result.rows;
+  return redis;
 }
 
 // ---------------------------------------------------------------------------
@@ -107,7 +89,13 @@ function copyMessage(targetChatId, fromChatId, messageId) {
 }
 
 // ---------------------------------------------------------------------------
-// Consultas a Postgres y normalización
+// Consultas a Upstash Redis y normalización
+//
+// Estructura de claves (la escribe upload):
+//   books:ids                  Set de message_id con estado='ok'
+//   book:{message_id}          JSON del libro (calibre_id, titulo, chat_id, ...)
+//   authors                    Hash campo author_id -> { id, nombre, normalizado }
+//   author:{author_id}:books   Set de message_id de ese autor (estado='ok')
 // ---------------------------------------------------------------------------
 
 export function normalizeAuthor(value) {
@@ -118,84 +106,81 @@ export function normalizeAuthor(value) {
 }
 
 export async function countEpubs() {
-  const rows = await queryRows("SELECT COUNT(*) AS total FROM books WHERE estado = 'ok'");
-  return rows.length ? Number(rows[0].total) : 0;
+  const total = await getRedis().scard('books:ids');
+  return Number(total || 0);
 }
 
 export async function findBookByMessageId(messageId) {
-  const rows = await queryRows(
-    "SELECT chat_id, message_id, cover_message_id, titulo FROM books WHERE message_id = $1 AND estado = 'ok'",
-    [messageId],
-  );
-  if (rows.length === 0) return null;
-  const r = rows[0];
+  const r = await getRedis().get(`book:${messageId}`);
+  if (!r || typeof r !== 'object') return null;
   return {
-    chatId: r.chat_id !== null ? Number(r.chat_id) : null,
-    messageId: r.message_id !== null ? Number(r.message_id) : null,
-    coverMessageId: r.cover_message_id !== null ? Number(r.cover_message_id) : null,
+    chatId: r.chat_id !== null && r.chat_id !== undefined ? Number(r.chat_id) : null,
+    messageId: r.message_id !== null && r.message_id !== undefined ? Number(r.message_id) : null,
+    coverMessageId: r.cover_message_id !== null && r.cover_message_id !== undefined ? Number(r.cover_message_id) : null,
     titulo: r.titulo,
   };
 }
 
-function sampleRandom(items, limit) {
-  const copy = [...items];
-  for (let i = copy.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [copy[i], copy[j]] = [copy[j], copy[i]];
-  }
-  return copy.slice(0, limit);
+async function attachAuthorTotals(authors) {
+  if (authors.length === 0) return [];
+  const p = getRedis().pipeline();
+  for (const a of authors) p.scard(`author:${a.id}:books`);
+  const counts = await p.exec();
+  return authors.map((a, i) => ({
+    id: Number(a.id),
+    nombre: a.nombre,
+    normalizado: a.normalizado,
+    total: Number(counts[i] || 0),
+  }));
 }
 
 export async function listAuthors(query = null, limit = AUTHOR_LIMIT) {
-  let sql = `
-    SELECT a.id, a.nombre, a.normalizado, COUNT(b.calibre_id) AS total
-      FROM autores a
-      JOIN libros_autores la ON la.autor_id = a.id
-      JOIN books b ON b.calibre_id = la.calibre_id AND b.estado = 'ok'
-  `;
-  const params = [];
+  const r = getRedis();
+  let selected = [];
+
   if (query) {
     const tokens = [...new Set(normalizeAuthor(query).match(/[\p{L}\p{N}_]+/gu) || [])].sort();
     if (tokens.length === 0) return [];
-    sql += ' WHERE ' + tokens.map((_, i) => `a.normalizado LIKE $${i + 1}`).join(' AND ');
-    for (const token of tokens) params.push(`%${token}%`);
+    const all = (await r.hgetall('authors')) || {};
+    selected = Object.values(all)
+      .filter((a) => a && typeof a === 'object' && tokens.every((t) => String(a.normalizado || '').includes(t)))
+      .sort((a, b) => (a.normalizado < b.normalizado ? -1 : a.normalizado > b.normalizado ? 1 : 0))
+      .slice(0, limit);
+  } else {
+    const fields = await r.hrandfield('authors', limit);
+    const list = Array.isArray(fields) ? fields : fields ? [fields] : [];
+    if (list.length > 0) {
+      const p = r.pipeline();
+      for (const f of list) p.hget('authors', String(f));
+      const results = await p.exec();
+      selected = results
+        .filter((a) => a && typeof a === 'object')
+        .sort((a, b) => (a.normalizado < b.normalizado ? -1 : a.normalizado > b.normalizado ? 1 : 0));
+    }
   }
-  sql += ' GROUP BY a.id, a.nombre, a.normalizado ORDER BY a.normalizado';
 
-  const raw = await queryRows(sql, params);
-  const rows = raw.map((r) => ({
-    id: Number(r.id),
-    nombre: r.nombre,
-    normalizado: r.normalizado,
-    total: Number(r.total),
-  }));
-
-  if (query) return rows.slice(0, limit);
-  const sampled = sampleRandom(rows, limit);
-  sampled.sort((a, b) => a.normalizado.localeCompare(b.normalizado, 'es'));
-  return sampled;
+  return attachAuthorTotals(selected);
 }
 
 export async function authorBooks(authorId) {
-  const authors = await queryRows('SELECT nombre FROM autores WHERE id = $1', [authorId]);
-  if (authors.length === 0) return { name: null, books: [] };
+  const r = getRedis();
+  const author = await r.hget('authors', String(authorId));
+  if (!author || typeof author !== 'object') return { name: null, books: [] };
 
-  const raw = await queryRows(
-    `
-    SELECT b.calibre_id, b.titulo, b.serie, b.fecha, b.message_id
-      FROM libros_autores la
-      JOIN books b ON b.calibre_id = la.calibre_id AND b.estado = 'ok'
-     WHERE la.autor_id = $1
-    `,
-    [authorId],
-  );
-  const books = raw.map((b) => ({
-    calibreId: Number(b.calibre_id),
-    titulo: b.titulo,
-    serie: b.serie,
-    fecha: b.fecha,
-    messageId: b.message_id !== null ? Number(b.message_id) : null,
-  }));
+  const mids = await r.smembers(`author:${authorId}:books`);
+  if (!mids || mids.length === 0) return { name: author.nombre, books: [] };
+
+  const raw = await r.mget(mids.map((m) => `book:${m}`));
+  const books = raw
+    .filter((b) => b && typeof b === 'object')
+    .map((b) => ({
+      calibreId: Number(b.calibre_id),
+      titulo: b.titulo,
+      serie: b.serie,
+      fecha: b.fecha,
+      messageId: b.message_id !== null && b.message_id !== undefined ? Number(b.message_id) : null,
+    }));
+
   books.sort((a, b) => {
     const na = normalizeAuthor(a.titulo || '');
     const nb = normalizeAuthor(b.titulo || '');
@@ -203,7 +188,7 @@ export async function authorBooks(authorId) {
     if (na > nb) return 1;
     return a.calibreId - b.calibreId;
   });
-  return { name: authors[0].nombre, books };
+  return { name: author.nombre, books };
 }
 
 // ---------------------------------------------------------------------------

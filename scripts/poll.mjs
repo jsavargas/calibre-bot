@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { BOT_VERSION, callTelegram, closeDb, getAdminId, getToken, handleUpdate, pgDsn } from './bot.js';
+import { BOT_VERSION, callTelegram, getAdminId, getToken, handleUpdate, redisConfigured } from '../bot.js';
 
-function loadDotEnv() {
-  const envPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '.env');
-  if (!fs.existsSync(envPath)) return;
-  for (const rawLine of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(SCRIPT_DIR, '..');
+
+function parseEnvFile(filePath) {
+  if (!fs.existsSync(filePath)) return;
+  for (const rawLine of fs.readFileSync(filePath, 'utf8').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#') || !line.includes('=')) continue;
     const eq = line.indexOf('=');
@@ -19,14 +21,24 @@ function loadDotEnv() {
   }
 }
 
+function loadLocalEnv() {
+  // Solo TOKEN y ADMIN (más WEBHOOK_SECRET opcional si alguien lo usa).
+  parseEnvFile(path.join(ROOT_DIR, '.env'));
+  // Para desarrollo local, reutiliza las credenciales de Upstash del uploader
+  // situado en la carpeta superior (../.upstash) sin necesidad de copiarlas a .env.
+  if (!process.env.KV_REST_API_URL && !process.env.UPSTASH_REDIS_REST_URL) {
+    parseEnvFile(path.join(ROOT_DIR, '..', '.upstash'));
+  }
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export async function main() {
-  loadDotEnv();
+  loadLocalEnv();
   getToken();
   getAdminId();
-  if (!pgDsn()) {
-    throw new Error('Define DATABASE_URL (o POSTGRES_URL) en .env para que el bot pueda leer los libros.');
+  if (!redisConfigured()) {
+    throw new Error('Faltan credenciales de Upstash (KV_REST_API_URL y KV_REST_API_TOKEN en entorno o ../.upstash).');
   }
 
   // En polling no puede haber webhook activo para el mismo token.
@@ -62,7 +74,6 @@ export async function main() {
     }
   }
 
-  await closeDb();
   console.log('bot detenido');
 }
 
