@@ -1460,6 +1460,7 @@ async function dispatchUpdate(update) {
   const userId = message.from ? message.from.id : null;
   const senderChatId = message.sender_chat?.id ?? null;
   const text = typeof message.text === 'string' ? message.text : null;
+  const messageId = message.message_id;
 
   logInfo('update_received', {
     update_id: updateId,
