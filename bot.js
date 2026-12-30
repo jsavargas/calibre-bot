@@ -955,7 +955,7 @@ async function autorCommand(chatId, userId, query) {
   }
 }
 
-async function titleCommand(chatId, userId, query) {
+async function titleCommand(chatId, userId, query, messageId = null) {
   const t0 = Date.now();
   const q = (query || '').trim();
   stepLog('title', 'inicio', { chat_id: chatId, user_id: userId, query: q || null });
@@ -982,7 +982,7 @@ async function titleCommand(chatId, userId, query) {
   }
 }
 
-async function allCommand(chatId, userId, query) {
+async function allCommand(chatId, userId, query, messageId = null) {
   const t0 = Date.now();
   const q = (query || '').trim();
   stepLog('all', 'inicio', { chat_id: chatId, user_id: userId, query: q || null });
