@@ -12,7 +12,7 @@ from telegram import Update
 from telegram.error import TelegramError
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
-BOT_VERSION = "0.0.0010"
+BOT_VERSION = "0.0.0011"
 AUTHOR_LIMIT = 30
 AUTHOR_SPLIT_RE = re.compile(r"\s*(?:,|&|;)\s*")
 MAX_REPLY_CHARS = 3800
@@ -42,13 +42,13 @@ WELCOME_MESSAGE = (
 # ---------------------------------------------------------------------------
 
 def get_admin_id() -> int:
-    value = os.getenv("admin")
+    value = os.getenv("ADMIN")
     if not value:
-        raise RuntimeError("La variable de entorno admin no está definida")
+        raise RuntimeError("La variable de entorno ADMIN no está definida")
     try:
         return int(value)
     except ValueError as exc:
-        raise RuntimeError("La variable de entorno admin debe ser numérica") from exc
+        raise RuntimeError("La variable de entorno ADMIN debe ser numérica") from exc
 
 
 def pg_dsn() -> str | None:
@@ -455,9 +455,9 @@ def register_handlers(application) -> None:
 
 
 async def process_webhook_update(update_data: dict) -> None:
-    token = os.getenv("tokenbot")
+    token = os.getenv("TOKEN")
     if not token:
-        raise RuntimeError("La variable de entorno tokenbot no está definida")
+        raise RuntimeError("La variable de entorno TOKEN no está definida")
     application = ApplicationBuilder().token(token).updater(None).build()
     register_handlers(application)
     async with application:
@@ -467,9 +467,9 @@ async def process_webhook_update(update_data: dict) -> None:
 
 
 def main() -> None:
-    token = os.getenv("tokenbot")
+    token = os.getenv("TOKEN")
     if not token:
-        raise RuntimeError("La variable de entorno tokenbot no está definida")
+        raise RuntimeError("La variable de entorno TOKEN no está definida")
     get_admin_id()
     if not pg_dsn():
         ensure_author_index_sqlite()

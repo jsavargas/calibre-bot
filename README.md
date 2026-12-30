@@ -22,12 +22,21 @@ base de datos Postgres en la nube.
 
 ## Variables de entorno
 
+`.env.example` incluye solo las dos variables que debes crear tú manualmente:
+
 | Variable | Obligatoria | Uso |
 | --- | --- | --- |
-| `tokenbot` | Sí | Token del bot de Telegram. |
-| `admin` | Sí | User ID de Telegram autorizado a usar los comandos. |
-| `DATABASE_URL` | Sí en Vercel | Cadena de conexión Postgres (Neon, Supabase o Vercel Postgres). También acepta `POSTGRES_URL`. |
-| `WEBHOOK_SECRET` | Recomendada | Token secreto que Telegram envía en la cabecera `X-Telegram-Bot-Api-Secret-Token` para validar que los `POST` vienen de Telegram. |
+| `TOKEN` | Sí | Token del bot de Telegram. |
+| `ADMIN` | Sí | User ID de Telegram autorizado a usar los comandos. |
+
+Además, para leer la base de datos Postgres en la nube, el bot lee `DATABASE_URL` (o
+`POSTGRES_URL`). Si conectas una integración de Postgres desde Vercel/Neon, Vercel
+suele inyectarla automáticamente; si la creas tú en otro proveedor, añade
+`DATABASE_URL` en Vercel con la cadena de conexión.
+
+`WEBHOOK_SECRET` es **opcional** (no va en `.env.example`). Sirve para que Telegram
+envíe una contraseña compartida en cada petición y el bot descarte `POST` falsos que
+no vengan de los servidores de Telegram. Si no la defines, el webhook funciona igual.
 
 Variables opcionales solo para ejecución local con SQLite:
 
@@ -52,19 +61,23 @@ de Neon/Supabase).
    ejecuta `schema.sql`.
 2. En Vercel: **Add New → Project** e importa `jsavargas/calibre-bot` (no hace falta
    cambiar el Framework Preset: usa `Other`).
-3. En **Settings → Environment Variables** añade:
-   - `tokenbot`
-   - `admin`
-   - `DATABASE_URL`
-   - `WEBHOOK_SECRET` (una cadena aleatoria larga, p. ej. generada con `openssl rand -hex 32`)
+3. En **Settings → Environment Variables** añade `TOKEN` y `ADMIN` (y comprueba que
+   esté disponible `DATABASE_URL` o `POSTGRES_URL` de tu base de datos). Si además
+   quieres activar `WEBHOOK_SECRET`, crea esa variable también con una cadena
+   aleatoria larga (por ejemplo `openssl rand -hex 32`).
 4. Despliega. Comprueba `https://<tu-proyecto>.vercel.app/api/webhook` en el
    navegador: debe responder JSON `{"ok": true, ...}`.
 5. Registra el webhook en Telegram (sustituye valores):
 
    ```sh
+   # Sin WEBHOOK_SECRET:
    curl "https://api.telegram.org/bot<TOKEN>/setWebhook" \
-     -d "url=https://<tu-proyecto>.vercel.app/api/webhook" \
-     -d "secret_token=<WEBHOOK_SECRET>"
+     -d "url=https://<tu-proyecto>.vercel.app/api/webhook"
+
+   # Con WEBHOOK_SECRET (usa el mismo valor en ambos sitios):
+   # curl "https://api.telegram.org/bot<TOKEN>/setWebhook" \
+   #   -d "url=https://<tu-proyecto>.vercel.app/api/webhook" \
+   #   -d "secret_token=<WEBHOOK_SECRET>"
    ```
 
 6. Comprueba que Telegram lo tiene registrado:
@@ -75,10 +88,10 @@ de Neon/Supabase).
 
 **Importante:** en Telegram un bot solo puede recibir updates por polling **o** por
 webhook, no por ambos a la vez. Antes de activar el webhook en Vercel, detén el
-contenedor `bot` que use `polling` con el mismo `tokenbot` (o ejecuta una vez
+contenedor `bot` que use `polling` con el mismo `TOKEN` (o ejecuta una vez
 `deleteWebhook?drop_pending_updates=true` si estuviera activo un webhook anterior).
 Si prefieres mantener el bot de Docker funcionando a la vez, crea un **segundo bot**
-en `@BotFather` y usa su propio `tokenbot` en Vercel.
+en `@BotFather` y usa su propio `TOKEN` en Vercel.
 
 ## Comandos
 
@@ -88,7 +101,7 @@ Todos requieren ser el usuario `admin`.
 | --- | --- |
 | `/start` | Bienvenida y ayuda breve. |
 | `/id` | Chat ID y user ID. |
-| `/version` | Versión del bot (`0.0.0010`). |
+| `/version` | Versión del bot (`0.0.0011`). |
 | `/count` | Cantidad de EPUBs subidos (`estado='ok'`). |
 | `/autor` | 30 autores aleatorios con libros subidos. |
 | `/autor <texto>` | Filtra autores por texto (sin distinguir acentos ni mayúsculas). |
@@ -107,8 +120,8 @@ Para probar en local contra la `library.db` que ya genera tu servidor actual:
 python3 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
-export tokenbot=<tu_token>
-export admin=<tu_user_id>
+export TOKEN=<tu_token>
+export ADMIN=<tu_user_id>
 export LOCAL_DB=/ruta/a/library.db
 python bot.py
 ```
