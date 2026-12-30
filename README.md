@@ -98,8 +98,10 @@ como respaldo) y después el EPUB desde el grupo original (`chat_id`).
 
 | Comando | Quién | Resultado |
 | --- | --- | --- |
-| `/addgroup` | Solo `ADMIN`, dentro de un grupo | Guarda el `chat_id` del grupo en `allowed_groups` (Upstash) para que sus miembros consulten libros. |
+| `/addgroup` | Solo `ADMIN`, dentro de un grupo | Guarda el `chat_id` del grupo en `allowed_groups` (Upstash) para que sus miembros consulten libros. Verifica con `SISMEMBER` que quedó guardado y responde confirmando. |
 | `/delgroup` | Solo `ADMIN`, dentro de un grupo | Quita ese grupo de `allowed_groups` (deja de autorizar a sus miembros). |
+| `/diag` | Solo `ADMIN` (cualquier chat) | Diagnóstico en vivo: `chat_id`/`chat_type`, tu `user_id` vs `ADMIN`, si el bot es miembro del grupo y puede escribir, si el grupo está en `allowed_groups`, lista de `allowed_groups` y prueba real de escritura (`SADD`+`DEL`) en Upstash. |
+| `/events` | Solo `ADMIN` (cualquier chat) | Muestra por Telegram los últimos ~45 pasos/eventos guardados en Redis (`bot:events`), sin tener que entrar en Vercel. |
 | `/start` | `ADMIN` o grupo autorizado | Bienvenida y ayuda breve. |
 | `/id` | `ADMIN` o grupo autorizado | Chat ID y user ID. |
 | `/version` | `ADMIN` o grupo autorizado | Versión del bot (`0.0.0014`). |
@@ -139,7 +141,30 @@ El bot escribe **una línea JSON por evento** (sin secretos: nunca registra `TOK
 2. Filtra por **Production** y manda un comando al bot. Puedes buscar por `event`
    (por ejemplo `"telegram_api_error"` o `"auth_denied"`).
 
-Eventos principales:
+### Traza paso a paso de cada comando (`command_step`)
+
+Cada vez que llega un comando (`/count`, `/addgroup`, `/autor`, `/bm`, etc.) el bot escribe
+varios logs `event: "command_step"` (o `command_step_error` si falla ese paso) con el mismo
+formato JSON de una línea (`console.log(JSON.stringify(...))`). Incluyen:
+
+- `command`: comando (`count`, `addgroup`…).
+- `step`: paso concreto (por ejemplo `parseado`, `inicio`, `check_allowed_groups_ok`,
+  `redis_SCARD_inicio`, `redis_SCARD_ok`, `redis_SADD_allowed_groups_inicio`,
+  `redis_SADD_allowed_groups_ok`, `redis_SISMEMBER_verificacion`,
+  `telegram_sendMessage_inicio`, `telegram_sendMessage_ok`, `fin`).
+- `msg`: explicación en español del paso que se está ejecutando.
+- `chat_id`, `user_id`, `ms` / `ms_total` (tiempos en ms), y el dato del paso (`total`, `allowed`, `sent_message_id`, `description` de Telegram en errores…).
+
+Todos esos pasos (y los `update_received`, `perm_check`, `auth_denied`, `telegram_api_error`…)
+se guardan también en la lista **`bot:events` de Upstash** (últimos 200), así que escribiendo
+**`/events`** en Telegram los puedes leer directamente.
+
+Además: si un `/addgroup` falla o no puedes responder en un grupo, el bot **envía un aviso
+privado al `ADMIN`** con el motivo exacto. Y si alguien intenta `/addgroup` sin ser `ADMIN`
+(o escribiendo como administrador anónimo, que llega con `from.id = 1087968824` y `sender_chat`),
+también queda en `bot:events` y se avisa al `ADMIN` en privado.
+
+### Tabla general de eventos
 
 | `event` | Qué te dice |
 | --- | --- |
