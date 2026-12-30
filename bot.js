@@ -1,6 +1,6 @@
 import { Redis } from '@upstash/redis';
 
-export const BOT_VERSION = '0.0.0016';
+export const BOT_VERSION = '0.0.0017';
 export const AUTHOR_LIMIT = 30;
 export const MAX_REPLY_CHARS = 3800;
 
@@ -992,11 +992,14 @@ async function dispatchUpdate(update) {
   // Comandos exclusivos del ADMIN (gestión y diagnóstico) en cualquier chat
   if (action === 'addgroup' || action === 'delgroup' || action === 'diag' || action === 'events') {
     if (!isAdmin) {
-      const motivo = isAnonymousGroupSender
-        ? `El mensaje salió como administrador anónimo o como canal (from.id=${userId}, sender_chat=${senderChatId}). Desactiva «Permanecer anónimo» / envía como tu usuario personal.`
-        : `Tu user_id (${userId}) no coincide con el ADMIN del bot (${adminId}).`;
-      stepLog(action, 'auth_denied', { chat_id: chatId, reason: motivo });
-      await replyTracked(action, chatId, `No autorizado para /${action}.\n${motivo}`);
+      const motivoLog = isAnonymousGroupSender
+        ? `mensaje enviado como administrador anónimo/canal (from.id=${userId}, sender_chat=${senderChatId})`
+        : `from.id=${userId} no es ADMIN`;
+      const motivoPublico = isAnonymousGroupSender
+        ? 'Si estás escribiendo como administrador anónimo, desactiva «Permanecer anónimo» y envíalo como tu usuario personal.'
+        : 'Este comando es solo para el administrador del bot.';
+      stepLog(action, 'auth_denied', { chat_id: chatId, reason: motivoLog });
+      await replyTracked(action, chatId, `No autorizado.\n${motivoPublico}`);
       await notifyAdminSafe(
         `ℹ️ Intento de /${action} NO autorizado en chat ${chatId} (${chat.title || chat.type || ''}):\n` +
           `- from.id=${userId} (ADMIN=${adminId})\n` +
