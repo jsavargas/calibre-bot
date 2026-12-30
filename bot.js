@@ -1,6 +1,6 @@
 import { Redis } from '@upstash/redis';
 
-export const BOT_VERSION = '1.0.2';
+export const BOT_VERSION = '1.0.3';
 export const AUTHOR_LIMIT = 30;
 export const MAX_REPLY_CHARS = 3800;
 
