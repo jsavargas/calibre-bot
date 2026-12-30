@@ -8,14 +8,22 @@ let redis = null;
 let botInfoPromise = null;
 
 export const WELCOME_MESSAGE =
-  '¡Hola! Bienvenido al bot.\n' +
-  'Usa /id para obtener el chat ID y tu user ID.\n' +
-  'Usa /version para ver la versión.\n' +
-  'Usa /count para ver cuántos EPUBs se subieron.\n' +
-  'Usa /autor para elegir un autor y /ax<id> para ver sus libros (/tdax<id> los envía en tandas respetando el ritmo de Telegram).\n' +
-  'Usa /title <título> para buscar por título y /all <texto> para buscar por título o autor.\n' +
-  'Usa /bm<id> para descargar la portada y el EPUB.\n' +
-  'Admin: /addgroup (en un grupo), /delgroup, /diag y /events.';
+  '👋 ¡Hola! Bienvenido al bot de gestión de libros 📚\n\n' +
+  'Soy un asistente que te ayuda a organizar y buscar tus libros electrónicos desde Telegram.\n\n' +
+  '🔹 Comandos principales:\n' +
+  '• /id — Obtén tu Chat ID y User ID\n' +
+  '• /version — Versión actual del bot\n' +
+  '• /count — Cuenta de EPUBs subidos\n' +
+  '• /autor — Elige un autor y /ax<id> para ver sus libros (en tandas)\n' +
+  '• /title <título> — Busca por título\n' +
+  '• /all <texto> — Busca por título o autor\n' +
+  '• /bm<id> — Descarga portada y EPUB\n\n' +
+  '🛡️ Comandos de administrador:\n' +
+  '• /addgroup — Agrega este bot a un grupo\n' +
+  '• /delgroup — Elimina al bot de un grupo\n' +
+  '• /diag — Ver diagnóstico del sistema\n' +
+  '• /events — Ver eventos recientes\n\n' +
+  '💡 ¡Explora los comandos y disfruta de tus libros!';
 
 // ---------------------------------------------------------------------------
 // Logging estructurado (1 línea JSON por evento, ideal para Vercel -> Logs)
