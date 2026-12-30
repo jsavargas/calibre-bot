@@ -1,6 +1,6 @@
 import { Redis } from '@upstash/redis';
 
-export const BOT_VERSION = '0.0.0015';
+export const BOT_VERSION = '0.0.0016';
 export const AUTHOR_LIMIT = 30;
 export const MAX_REPLY_CHARS = 3800;
 
@@ -466,8 +466,66 @@ async function notifyAdminSafe(text, context = {}) {
 }
 
 /**
+ * Calcula los permisos reales del bot en un chat.
+ * Ojo: cuando el bot tiene status="member", getChatMember NO trae can_send_*;
+ * los permisos de un miembro normal son los de chat.permissions (getChat).
+ */
+async function checkBotPermissions(chatId) {
+  const botInfo = await getBotInfo();
+  const member = await callTelegram('getChatMember', { chat_id: chatId, user_id: botInfo.id });
+  const fullChat = await callTelegram('getChat', { chat_id: chatId });
+  const status = member?.status || 'unknown';
+  const isGroupAdmin = status === 'administrator' || status === 'creator';
+  const gp = fullChat?.permissions || {};
+
+  let canSendText = false;
+  let canSendDocs = false;
+  let canSendPhotos = false;
+
+  if (isGroupAdmin) {
+    canSendText = member.can_post_messages !== false;
+    canSendDocs = true;
+    canSendPhotos = true;
+  } else if (status === 'restricted') {
+    canSendText = member.can_send_messages === true;
+    canSendDocs = member.can_send_documents === true;
+    canSendPhotos = member.can_send_photos === true;
+  } else if (status === 'member') {
+    canSendText = gp.can_send_messages !== false;
+    canSendDocs = gp.can_send_documents !== false;
+    canSendPhotos = gp.can_send_photos !== false;
+  }
+
+  return {
+    status,
+    isGroupAdmin,
+    canSendText,
+    canSendDocs,
+    canSendPhotos,
+    botUsername: botInfo.username,
+    chatTitle: fullChat?.title || '',
+  };
+}
+
+function permissionAdvice(p) {
+  if (p.isGroupAdmin) return '';
+  if (!p.canSendText && !p.canSendDocs) {
+    return (
+      `\n👉 Cómo arreglarlo: en "${p.chatTitle}" el bot tiene status="${p.status}" (no es admin) y los permisos generales del grupo tienen desactivado enviar mensajes y archivos.\n` +
+      `Opción A (recomendada): haz administrador a @${p.botUsername} en ese grupo (permiso de publicar mensajes).\n` +
+      `Opción B: en Permisos del grupo, dale a @${p.botUsername} permiso individual de «Enviar mensajes» y «Enviar archivos/media».`
+    );
+  }
+  if (!p.canSendText) {
+    return `\n👉 Falta permiso de enviar mensajes de texto a @${p.botUsername} en este grupo.`;
+  }
+  return '';
+}
+
+/**
  * Envía un mensaje al chat de origen registrando los pasos en los logs.
- * Si no puede escribir en ese chat, avisa por privado al ADMIN con el motivo exacto.
+ * Si no puede escribir en ese chat, avisa por privado al ADMIN con el motivo exacto
+ * y el diagnóstico de permisos del bot en ese grupo.
  */
 async function replyTracked(command, chatId, text, extra = {}) {
   const adminId = getAdminId();
@@ -483,10 +541,17 @@ async function replyTracked(command, chatId, text, extra = {}) {
   } catch (err) {
     stepLog(command, 'telegram_sendMessage_error', { chat_id: chatId, ...extra }, err);
     if (Number(chatId) !== Number(adminId)) {
+      let permInfo = '';
+      try {
+        const p = await checkBotPermissions(chatId);
+        permInfo = `\nEstado del bot ahí: status=${p.status} (admin_grupo=${p.isGroupAdmin}), puede_texto=${p.canSendText}, puede_docs=${p.canSendDocs}, puede_fotos=${p.canSendPhotos}` + permissionAdvice(p);
+      } catch {
+        permInfo = '';
+      }
       await notifyAdminSafe(
         `⚠️ El bot NO pudo escribir en el chat ${chatId} al responder a /${command}.\n` +
-          `Motivo de Telegram: ${err.message}\n\n` +
-          `Lo que intentaba enviar:\n${text.slice(0, 3000)}`,
+          `Motivo de Telegram: ${err.message}${permInfo}\n\n` +
+          `Lo que intentaba enviar:\n${text.slice(0, 2500)}`,
         { command, original_chat_id: chatId }
       );
     }
@@ -638,15 +703,16 @@ async function addGroupCommand(chat, userId) {
     return;
   }
 
-  // 1) Comprobar en Telegram cómo ve el bot este grupo (miembro, permisos, etc.)
+  // 1) Comprobar en Telegram cómo ve el bot este grupo (miembro, permisos reales de grupo, etc.)
+  let perms = null;
   try {
     stepLog('addgroup', 'telegram_getChatMember_bot_inicio', { chat_id: chat.id });
-    const botInfo = await getBotInfo();
-    const member = await callTelegram('getChatMember', { chat_id: chat.id, user_id: botInfo.id });
+    perms = await checkBotPermissions(chat.id);
     stepLog('addgroup', 'telegram_getChatMember_bot_ok', {
       chat_id: chat.id,
-      status: member?.status,
-      can_send: member?.can_send_messages ?? undefined,
+      status: perms.status,
+      can_send: perms.canSendText,
+      can_docs: perms.canSendDocs,
     });
   } catch (err) {
     stepLog('addgroup', 'telegram_getChatMember_bot_error', { chat_id: chat.id }, err);
@@ -690,12 +756,32 @@ async function addGroupCommand(chat, userId) {
 
   const title = chat.title ? ` (${chat.title})` : '';
   logInfo('addgroup_ok', { chat_id: chat.id, chat_type: type, chat_title: chat.title, user_id: userId, was_new: Number(added) === 1 });
+  const warnPerms =
+    perms && !perms.canSendText
+      ? `\n\n⚠️ Ojo: ahora mismo el bot NO tiene permiso para escribir en este grupo (status=${perms.status}, permisos de texto=${perms.canSendText}, docs=${perms.canSendDocs}).`
+      : '';
   await replyTracked(
     'addgroup',
     chat.id,
     `✅ Grupo autorizado${title} (ID: ${chat.id}).\n` +
       'Los miembros de este grupo ya pueden consultar libros (/count, /autor, /ax<id>) y descargarlos (/bm<id>).'
+      + warnPerms
   );
+
+  // Aviso privado garantizado al ADMIN si el grupo se guardó pero el bot no puede hablar ahí
+  if (perms && (!perms.canSendText || !perms.canSendDocs)) {
+    await notifyAdminSafe(
+      `✅ /addgroup SÍ guardó en Upstash el grupo "${chat.title || ''}" (${chat.id}) en allowed_groups.\n` +
+        `⚠️ PERO el bot no puede responder ahí todavía:\n` +
+        `• status=${perms.status} (es admin del grupo: ${perms.isGroupAdmin})\n` +
+        `• puede enviar texto: ${perms.canSendText}\n` +
+        `• puede enviar EPUBs (documentos): ${perms.canSendDocs}\n` +
+        `• puede enviar portadas (fotos): ${perms.canSendPhotos}` +
+        permissionAdvice(perms) +
+        `\n\nMientras no le des permiso, nadie recibirá respuestas dentro de ese grupo. Tú puedes probarle desde tu privado con /diag o revisar allowed_groups.`,
+      { command: 'addgroup', original_chat_id: chat.id }
+    );
+  }
   stepLog('addgroup', 'fin_ok', { chat_id: chat.id, ms_total: Date.now() - t0 });
 }
 
@@ -758,18 +844,17 @@ async function diagCommand(chat, userId, isAdmin, updateKind, senderChatId) {
     lines.push(`⚠️ sender_chat.id=${senderChatId}: este mensaje se envió "como grupo/canal" (anónimo), no como tu usuario personal.`);
   }
 
-  // ¿Bot existe / miembro de este chat?
+  // ¿Bot existe / miembro de este chat y con qué permisos reales?
   try {
-    const botInfo = await getBotInfo();
-    lines.push(`Bot en Telegram: @${botInfo.username} (id=${botInfo.id})`);
-    try {
-      const m = await callTelegram('getChatMember', { chat_id: chat.id, user_id: botInfo.id });
-      lines.push(`Membresía del bot en este chat: status=${m.status} can_send_messages=${m.can_send_messages ?? 'n/a'}`);
-    } catch (err) {
-      lines.push(`❌ getChatMember del bot en este chat FALLÓ: ${err.message}`);
+    const p = await checkBotPermissions(chat.id);
+    lines.push(`Bot en Telegram: @${p.botUsername}`);
+    lines.push(`Membresía en este chat: status=${p.status} (admin del grupo=${p.isGroupAdmin})`);
+    lines.push(`Puede enviar → texto: ${p.canSendText} | EPUBs (docs): ${p.canSendDocs} | portadas (fotos): ${p.canSendPhotos}`);
+    if (!p.canSendText || !p.canSendDocs) {
+      lines.push(permissionAdvice(p).trim());
     }
   } catch (err) {
-    lines.push(`❌ getMe FALLÓ: ${err.message}`);
+    lines.push(`❌ Comprobación de permisos del bot FALLÓ: ${err.message}`);
   }
 
   // ¿Grupo en allowed_groups?

@@ -159,8 +159,14 @@ Todos esos pasos (y los `update_received`, `perm_check`, `auth_denied`, `telegra
 se guardan también en la lista **`bot:events` de Upstash** (últimos 200), así que escribiendo
 **`/events`** en Telegram los puedes leer directamente.
 
-Además: si un `/addgroup` falla o no puedes responder en un grupo, el bot **envía un aviso
-privado al `ADMIN`** con el motivo exacto. Y si alguien intenta `/addgroup` sin ser `ADMIN`
+Además: si un `/addgroup` falla o el bot no puede escribir en un grupo, el bot **envía un aviso
+privado al `ADMIN`** con el motivo exacto. Si Telegram devuelve
+`not enough rights to send text messages` (por ejemplo en grupos donde solo los admins pueden
+escribir y el bot tiene `status: "member"`), el bot calcula los permisos reales cruzando
+`getChatMember` con `chat.permissions` (`getChat`) y te envía **por privado** el resultado
+del comando (por ejemplo el total de `/count` o el informe de `/diag`), los permisos que le
+faltan (`texto`, `EPUBs/documentos`, `portadas/fotos`) y cómo arreglarlo (hacer admin a
+`@Bibliomantibot` o darle permiso individual de enviar mensajes y archivos). Y si alguien intenta `/addgroup` sin ser `ADMIN`
 (o escribiendo como administrador anónimo, que llega con `from.id = 1087968824` y `sender_chat`),
 también queda en `bot:events` y se avisa al `ADMIN` en privado.
 

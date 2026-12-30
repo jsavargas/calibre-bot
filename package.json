@@ -1,6 +1,6 @@
 {
   "name": "calibre-bot",
-  "version": "0.0.15",
+  "version": "0.0.16",
   "private": true,
   "type": "module",
   "description": "Bot de Telegram para calibre en Vercel (webhook Node.js + Upstash Redis)",
