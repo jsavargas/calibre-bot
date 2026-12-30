@@ -9,29 +9,21 @@ let botInfoPromise = null;
 
 export const WELCOME_MESSAGE =
   '👋 ¡Hola! Bienvenido al bot de gestión de libros 📚\n\n' +
-  'Soy tu asistente personal para organizar y descubrir libros electrónicos\n'
-  'directamente desde Telegram.\n\n' +
-  '📖 Este bot cuenta con una completa biblioteca de libros en formato EPUB\n' +
-  'para que puedas enviarlos a tus dispositivos.\n\n' +
-  '🔍 ¿Cómo puedo ayudarte?\n\n' +
+  'Soy tu asistente personal para organizar y descubrir libros electrónicos\n' +
+  'desde Telegram.\n\n' +
+  '📖 Biblioteca de +88,000 libros en formato EPUB.\n\n' +
   '🔹 Comandos principales:\n' +
-  '• /help — Muestra este mensaje de ayuda\n' +
-  '• /id — Obtén tu Chat ID y User ID\n' +
-  '• /version — Versión actual del bot\n' +
-  '• /count — Cuenta total de EPUBs subidos\n' +
-  '• /autor <nombre> — Busca libros por autor\n' +
-  '• /title <título> — Busca un libro por su título\n' +
+  '• /help — Ayuda y comandos\n' +
+  '• /id — Chat ID y User ID\n' +
+  '• /version — Versión del bot\n' +
+  '• /count — Cuenta de EPUBs subidos\n' +
+  '• /autor <nombre> — Busca por autor\n' +
+  '• /title <título> — Busca por título\n' +
   '• /all <texto> — Busca por título o autor\n' +
-  '• /bm<id> — Descarga portada y EPUB de un libro\n\n' +
-  '📚 Búsqueda por series:\n' +
-  '• /serie <nombre> — Busca una serie por nombre\n' +
-  '• /se <id> — Ver libros de una serie\n\n' +
-  '🛡️ Comandos de administrador:\n' +
-  '• /addgroup — Agrega el bot a un grupo de Telegram\n' +
-  '• /delgroup — Elimina al bot de un grupo\n' +
-  '• /diag — Ver diagnóstico del sistema\n' +
-  '• /events — Ver eventos recientes\n\n' +
-  '💡 Consejo: Usa /autor y /title para encontrar rápidamente lo que buscas.\n\n' +
+  '• /bm<id> — Descarga portada y EPUB\n\n' +
+  '📚 Series: /serie <nombre> /se <id>\n\n' +
+  '🛡️ Admin: /addgroup /delgroup /diag /events\n\n' +
+  '💡 Tip: Usa /autor y /title para buscar rápido.\n\n' +
   '¡Explora y disfruta de tus libros!';
 
 // ---------------------------------------------------------------------------
