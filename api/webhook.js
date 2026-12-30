@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { BOT_VERSION, handleUpdate } from '../bot.js';
+import { BOT_VERSION, handleUpdate, logError, logInfo } from '../bot.js';
 
 function jsonResponse(payload, status = 200) {
   return Response.json(payload, {
@@ -18,17 +18,30 @@ async function handleFetch(request) {
   const method = request.method.toUpperCase();
 
   if (method === 'GET' || method === 'HEAD') {
+    logInfo('webhook_healthcheck', { method, version: BOT_VERSION });
     return jsonResponse({ ok: true, service: 'calibre-bot', version: BOT_VERSION });
   }
 
   if (method !== 'POST') {
+    logInfo('webhook_method_not_allowed', { method });
     return jsonResponse({ ok: false, error: 'method_not_allowed' }, 405);
   }
 
   const secret = process.env.WEBHOOK_SECRET;
+  const got = request.headers.get('x-telegram-bot-api-secret-token');
+  logInfo('webhook_post_received', {
+    has_secret_config: Boolean(secret),
+    has_secret_header: Boolean(got),
+    content_type: request.headers.get('content-type') || undefined,
+  });
+
   if (secret) {
-    const got = request.headers.get('x-telegram-bot-api-secret-token');
     if (!isValidSecret(got, secret)) {
+      logInfo('webhook_unauthorized', {
+        reason: 'secret_token_mismatch',
+        got_length: got ? got.length : 0,
+        expected_length: secret.length,
+      });
       return jsonResponse({ ok: false, error: 'unauthorized' }, 401);
     }
   }
@@ -36,19 +49,23 @@ async function handleFetch(request) {
   let update;
   try {
     update = await request.json();
-  } catch {
+  } catch (err) {
+    logError('webhook_invalid_json', {}, err);
     return jsonResponse({ ok: false, error: 'invalid_json' }, 400);
   }
 
   if (!update || typeof update !== 'object' || Array.isArray(update)) {
+    logInfo('webhook_invalid_payload', { payload_type: typeof update });
     return jsonResponse({ ok: false, error: 'invalid_json' }, 400);
   }
 
+  const started = Date.now();
   try {
     await handleUpdate(update);
+    logInfo('webhook_done', { update_id: update.update_id, status: 200, duration_ms: Date.now() - started });
   } catch (err) {
     // Devolvemos 200 igualmente para que Telegram no reintente en bucle el update.
-    console.error('webhook process_error:', err?.name || 'Error', err?.message || err);
+    logError('webhook_process_error', { update_id: update.update_id, duration_ms: Date.now() - started }, err);
   }
 
   return jsonResponse({ ok: true });

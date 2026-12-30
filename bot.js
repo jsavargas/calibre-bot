@@ -1,6 +1,6 @@
 import { Redis } from '@upstash/redis';
 
-export const BOT_VERSION = '0.0.0013';
+export const BOT_VERSION = '0.0.0014';
 export const AUTHOR_LIMIT = 30;
 export const MAX_REPLY_CHARS = 3800;
 
@@ -13,6 +13,39 @@ export const WELCOME_MESSAGE =
   'Usa /count para ver cuántos EPUBs se subieron.\n' +
   'Usa /autor para elegir un autor y /ax<id> para ver sus libros.\n' +
   'Usa /bm<id> para descargar la portada y el EPUB.';
+
+// ---------------------------------------------------------------------------
+// Logging estructurado (1 línea JSON por evento, ideal para Vercel -> Logs)
+// Nunca registra TOKEN, WEBHOOK_SECRET ni tokens de Redis.
+// ---------------------------------------------------------------------------
+
+function cleanFields(fields) {
+  const out = {};
+  for (const [k, v] of Object.entries(fields || {})) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+export function logInfo(event, fields = {}) {
+  console.log(JSON.stringify({ level: 'info', event, ...cleanFields(fields) }));
+}
+
+export function logError(event, fields = {}, err = null) {
+  const payload = { level: 'error', event, ...cleanFields(fields) };
+  if (err) {
+    payload.error = err && err.message ? String(err.message) : String(err);
+    if (err && err.name && err.name !== 'Error') payload.error_name = err.name;
+    if (err && err.stack) {
+      payload.stack = String(err.stack)
+        .split('\n')
+        .slice(1, 5)
+        .map((s) => s.trim())
+        .join(' <- ');
+    }
+  }
+  console.error(JSON.stringify(payload));
+}
 
 // ---------------------------------------------------------------------------
 // Configuración y Upstash Redis (HTTP REST, ideal para serverless)
@@ -62,15 +95,38 @@ export function getRedis() {
 
 export async function callTelegram(method, payload) {
   const token = getToken();
-  const resp = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(25_000),
-  });
+  const ctx = {
+    method,
+    chat_id: payload?.chat_id,
+    from_chat_id: payload?.from_chat_id,
+    message_id: payload?.message_id,
+  };
+  const started = Date.now();
+
+  let resp;
+  try {
+    resp = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(25_000),
+    });
+  } catch (err) {
+    logError('telegram_network_error', { ...ctx, duration_ms: Date.now() - started }, err);
+    throw err;
+  }
+
   const data = await resp.json().catch(() => null);
   if (!resp.ok || !data || data.ok !== true) {
     const desc = data?.description || `HTTP ${resp.status}`;
+    logError('telegram_api_error', {
+      ...ctx,
+      duration_ms: Date.now() - started,
+      http_status: resp.status,
+      telegram_error_code: data?.error_code,
+      description: desc,
+      parameters: data?.parameters || undefined,
+    });
     throw new Error(`Telegram ${method}: ${desc}`);
   }
   return data.result;
@@ -96,6 +152,7 @@ function copyMessage(targetChatId, fromChatId, messageId) {
 //   book:{message_id}          JSON del libro (calibre_id, titulo, chat_id, ...)
 //   authors                    Hash campo author_id -> { id, nombre, normalizado }
 //   author:{author_id}:books   Set de message_id de ese autor (estado='ok')
+//   allowed_groups             Set de chat_id de grupos autorizados con /addgroup
 // ---------------------------------------------------------------------------
 
 export function normalizeAuthor(value) {
@@ -103,6 +160,13 @@ export function normalizeAuthor(value) {
     .normalize('NFKD')
     .replace(/\p{M}/gu, '')
     .toLowerCase();
+}
+
+const ALLOWED_GROUPS_KEY = 'allowed_groups';
+
+export async function isAllowedGroup(chatId) {
+  const result = await getRedis().sismember(ALLOWED_GROUPS_KEY, String(chatId));
+  return Number(result) === 1;
 }
 
 export async function countEpubs() {
@@ -146,6 +210,7 @@ export async function listAuthors(query = null, limit = AUTHOR_LIMIT) {
       .filter((a) => a && typeof a === 'object' && tokens.every((t) => String(a.normalizado || '').includes(t)))
       .sort((a, b) => (a.normalizado < b.normalizado ? -1 : a.normalizado > b.normalizado ? 1 : 0))
       .slice(0, limit);
+    logInfo('authors_filter_detail', { tokens: tokens.length, hash_fields: Object.keys(all).length });
   } else {
     const fields = await r.hrandfield('authors', limit);
     const list = Array.isArray(fields) ? fields : fields ? [fields] : [];
@@ -228,35 +293,38 @@ export function formatAuthorBooks(authorId, name, books) {
 // Comandos
 // ---------------------------------------------------------------------------
 
-async function startCommand(chatId) {
+async function startCommand(chatId, userId) {
   await sendMessage(chatId, WELCOME_MESSAGE);
+  logInfo('command_ok', { command: 'start', chat_id: chatId, user_id: userId });
 }
 
 async function idCommand(chatId, userId) {
-  console.log(`command=id chat_id=${chatId} user_id=${userId}`);
   await sendMessage(chatId, `Chat ID: ${chatId}\nUser ID: ${userId}`);
+  logInfo('command_ok', { command: 'id', chat_id: chatId, user_id: userId });
 }
 
 async function versionCommand(chatId, userId) {
-  console.log(`command=version chat_id=${chatId} user_id=${userId}`);
   await sendMessage(chatId, `Versión: ${BOT_VERSION}`);
+  logInfo('command_ok', { command: 'version', chat_id: chatId, user_id: userId, version: BOT_VERSION });
 }
 
 async function countCommand(chatId, userId) {
+  const t0 = Date.now();
   try {
     const total = await countEpubs();
-    console.log(`command=count chat_id=${chatId} user_id=${userId} total=${total}`);
     await sendMessage(chatId, `EPUBs subidos a Telegram: ${total}`);
+    logInfo('command_ok', { command: 'count', chat_id: chatId, user_id: userId, total, db_ms: Date.now() - t0 });
   } catch (err) {
-    console.error(`command=count error=${err?.name || 'Error'} ${err?.message || err}`);
+    logError('command_error', { command: 'count', step: 'upstash_scard', chat_id: chatId, user_id: userId }, err);
     await sendMessage(chatId, 'No pude leer el contador.');
   }
 }
 
 async function autorCommand(chatId, userId, query) {
+  const t0 = Date.now();
   try {
     const authors = await listAuthors(query || null);
-    console.log(`command=autor chat_id=${chatId} user_id=${userId} query=${query} shown=${authors.length}`);
+    logInfo('autor_query', { chat_id: chatId, user_id: userId, query: query || null, shown: authors.length, db_ms: Date.now() - t0 });
     if (authors.length === 0) {
       await sendMessage(chatId, query ? `No encontré autores para '${query}'.` : 'No hay autores registrados todavía.');
       return;
@@ -264,15 +332,16 @@ async function autorCommand(chatId, userId, query) {
     const header = query ? `Seleccione un Autor (${query}):` : 'Seleccione un Autor:';
     await sendMessage(chatId, formatAuthorList(header, authors));
   } catch (err) {
-    console.error(`command=autor error=${err?.name || 'Error'} ${err?.message || err}`);
+    logError('command_error', { command: 'autor', step: 'upstash_listAuthors', chat_id: chatId, user_id: userId, query }, err);
     await sendMessage(chatId, 'No pude leer los autores.');
   }
 }
 
 async function axCommand(chatId, userId, authorId) {
+  const t0 = Date.now();
   try {
     const { name, books } = await authorBooks(authorId);
-    console.log(`command=ax chat_id=${chatId} user_id=${userId} author_id=${authorId} books=${books.length}`);
+    logInfo('ax_query', { chat_id: chatId, user_id: userId, author_id: authorId, author_found: name !== null, books: books.length, db_ms: Date.now() - t0 });
     if (name === null) {
       await sendMessage(chatId, 'No encontré ese autor.');
     } else if (books.length === 0) {
@@ -281,45 +350,124 @@ async function axCommand(chatId, userId, authorId) {
       await sendMessage(chatId, formatAuthorBooks(authorId, name, books));
     }
   } catch (err) {
-    console.error(`command=ax error=${err?.name || 'Error'} ${err?.message || err}`);
+    logError('command_error', { command: 'ax', step: 'upstash_authorBooks', chat_id: chatId, user_id: userId, author_id: authorId }, err);
     await sendMessage(chatId, 'No pude leer los libros del autor.');
   }
 }
 
 async function bmCommand(chatId, userId, messageId) {
+  const t0 = Date.now();
   let book;
   try {
     book = await findBookByMessageId(messageId);
   } catch (err) {
-    console.error(`command=bm db_error=${err?.name || 'Error'} message_id=${messageId} ${err?.message || err}`);
+    logError('command_error', { command: 'bm', step: 'upstash_get_book', chat_id: chatId, user_id: userId, message_id: messageId }, err);
     await sendMessage(chatId, 'No pude leer el libro.');
     return;
   }
   if (!book || book.messageId === null || book.chatId === null) {
+    logInfo('bm_not_found', { chat_id: chatId, user_id: userId, message_id: messageId });
     await sendMessage(chatId, 'No encontré ese libro.');
     return;
   }
 
   const { chatId: groupChatId, messageId: storedId, titulo } = book;
   const coverId = book.coverMessageId || (storedId > 1 ? storedId - 1 : null);
+  let coverOk = false;
+
+  logInfo('bm_start', {
+    chat_id: chatId,
+    user_id: userId,
+    source_chat_id: groupChatId,
+    message_id: storedId,
+    cover_id: coverId,
+    title: titulo,
+  });
 
   if (coverId) {
     try {
       await copyMessage(chatId, groupChatId, coverId);
+      coverOk = true;
     } catch (err) {
-      console.warn(`command=bm sin_portada message_id=${storedId} cover_id=${coverId} error=${err?.message || err}`);
+      logError('bm_cover_failed_continue_with_epub', {
+        chat_id: chatId,
+        source_chat_id: groupChatId,
+        message_id: storedId,
+        cover_id: coverId,
+      }, err);
     }
   }
 
   try {
     await copyMessage(chatId, groupChatId, storedId);
   } catch (err) {
-    console.error(`command=bm telegram_error message_id=${storedId} error=${err?.message || err}`);
+    logError('bm_epub_failed', {
+      command: 'bm',
+      chat_id: chatId,
+      user_id: userId,
+      source_chat_id: groupChatId,
+      message_id: storedId,
+      cover_id: coverId,
+      cover_ok: coverOk,
+    }, err);
     await sendMessage(chatId, 'No pude recuperar el libro de Telegram.');
     return;
   }
 
-  console.log(`command=bm chat_id=${chatId} user_id=${userId} message_id=${storedId} cover_id=${coverId} title=${titulo}`);
+  logInfo('bm_ok', {
+    chat_id: chatId,
+    user_id: userId,
+    source_chat_id: groupChatId,
+    message_id: storedId,
+    cover_id: coverId,
+    cover_ok: coverOk,
+    duration_ms: Date.now() - t0,
+  });
+}
+
+async function addGroupCommand(chat, userId) {
+  const type = chat.type || '';
+  logInfo('addgroup_attempt', { chat_id: chat.id, chat_type: type, chat_title: chat.title, user_id: userId });
+  if (type !== 'group' && type !== 'supergroup') {
+    logInfo('addgroup_rejected', { chat_id: chat.id, chat_type: type, reason: 'chat_is_not_a_group' });
+    await sendMessage(
+      chat.id,
+      'Este comando solo se puede usar dentro de un grupo. Escribe /addgroup en el grupo que quieras autorizar.'
+    );
+    return;
+  }
+  try {
+    const added = await getRedis().sadd(ALLOWED_GROUPS_KEY, String(chat.id));
+    logInfo('addgroup_ok', { chat_id: chat.id, chat_type: type, chat_title: chat.title, user_id: userId, was_new: Number(added) === 1 });
+  } catch (err) {
+    logError('command_error', { command: 'addgroup', step: 'upstash_sadd_allowed_groups', chat_id: chat.id, user_id: userId }, err);
+    await sendMessage(chat.id, 'No pude guardar el grupo en Upstash. Revisa los logs de Vercel.');
+    return;
+  }
+  const title = chat.title ? ` (${chat.title})` : '';
+  await sendMessage(
+    chat.id,
+    `Grupo autorizado${title} (ID: ${chat.id}).\n` +
+      'Los miembros de este grupo ya pueden consultar libros (/count, /autor, /ax<id>) y descargarlos (/bm<id>).'
+  );
+}
+
+async function delGroupCommand(chat, userId) {
+  logInfo('delgroup_attempt', { chat_id: chat.id, chat_type: chat.type, chat_title: chat.title, user_id: userId });
+  try {
+    const removed = await getRedis().srem(ALLOWED_GROUPS_KEY, String(chat.id));
+    logInfo('delgroup_ok', { chat_id: chat.id, chat_type: chat.type, chat_title: chat.title, user_id: userId, was_present: Number(removed) === 1 });
+  } catch (err) {
+    logError('command_error', { command: 'delgroup', step: 'upstash_srem_allowed_groups', chat_id: chat.id, user_id: userId }, err);
+    await sendMessage(chat.id, 'No pude quitar el grupo en Upstash. Revisa los logs de Vercel.');
+    return;
+  }
+  const title = chat.title ? ` (${chat.title})` : '';
+  await sendMessage(
+    chat.id,
+    `Grupo eliminado de la lista de autorizados${title} (ID: ${chat.id}).\n` +
+      'Solo el ADMIN podrá seguir usando los comandos aquí.'
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -327,40 +475,113 @@ async function bmCommand(chatId, userId, messageId) {
 // ---------------------------------------------------------------------------
 
 export async function handleUpdate(update) {
+  const updateId = update?.update_id;
   const message = update?.message || update?.edited_message;
-  if (!message || typeof message.text !== 'string' || !message.chat) return;
+  if (!message || !message.chat) {
+    logInfo('update_ignored', { update_id: updateId, reason: 'no_message_or_chat' });
+    return;
+  }
 
   const chatId = message.chat.id;
+  const chatType = message.chat.type;
   const userId = message.from ? message.from.id : null;
-  const text = message.text;
-  const adminId = getAdminId();
+  const text = typeof message.text === 'string' ? message.text : null;
 
-  if (userId === null || userId !== adminId) {
-    await sendMessage(chatId, 'No autorizado.');
+  logInfo('update_received', {
+    update_id: updateId,
+    chat_id: chatId,
+    chat_type: chatType,
+    chat_title: message.chat.title,
+    user_id: userId,
+    text: text !== null ? text.slice(0, 120) : null,
+  });
+
+  if (text === null) {
+    logInfo('update_ignored', { update_id: updateId, chat_id: chatId, reason: 'message_without_text' });
     return;
   }
+
+  let action = null;
+  let numArg = 0;
+  let argsText = '';
 
   const axMatch = /^\/ax(\d+)(?:@\w+)?(?:\s|$)/.exec(text);
-  if (axMatch) {
-    await axCommand(chatId, userId, Number(axMatch[1]));
-    return;
-  }
-
   const bmMatch = /^\/bm(\d+)(?:@\w+)?(?:\s|$)/.exec(text);
-  if (bmMatch) {
-    await bmCommand(chatId, userId, Number(bmMatch[1]));
+  const cmdMatch = /^\/([A-Za-z0-9_]+)(?:@\w+)?(?:\s+([\s\S]*))?$/.exec(text);
+
+  if (axMatch) {
+    action = 'ax';
+    numArg = Number(axMatch[1]);
+  } else if (bmMatch) {
+    action = 'bm';
+    numArg = Number(bmMatch[1]);
+  } else if (cmdMatch) {
+    action = cmdMatch[1].toLowerCase();
+    argsText = (cmdMatch[2] || '').trim();
+  } else {
+    logInfo('update_ignored', { update_id: updateId, chat_id: chatId, reason: 'not_a_command_format', text: text.slice(0, 80) });
     return;
   }
 
-  const cmdMatch = /^\/([A-Za-z0-9_]+)(?:@\w+)?(?:\s+([\s\S]*))?$/.exec(text);
-  if (!cmdMatch) return;
+  try {
+    getAdminId();
+    getToken();
+  } catch (err) {
+    logError('config_error', { chat_id: chatId, update_id: updateId }, err);
+    throw err;
+  }
 
-  const cmd = cmdMatch[1].toLowerCase();
-  const args = (cmdMatch[2] || '').trim();
+  const isAdmin = userId !== null && userId === getAdminId();
 
-  switch (cmd) {
+  // Gestión de grupos: exclusiva del ADMIN aunque el chat esté autorizado.
+  if (action === 'addgroup' || action === 'delgroup') {
+    if (!isAdmin) {
+      logInfo('auth_denied', { chat_id: chatId, chat_type: chatType, user_id: userId, action, reason: 'only_admin_can_manage_groups' });
+      await sendMessage(chatId, 'No autorizado.');
+      return;
+    }
+    if (action === 'addgroup') {
+      await addGroupCommand(message.chat, userId);
+    } else {
+      await delGroupCommand(message.chat, userId);
+    }
+    return;
+  }
+
+  // Resto de comandos (consulta/descarga): ADMIN en cualquier chat, o cualquier
+  // miembro dentro de un grupo autorizado con /addgroup.
+  if (!isAdmin) {
+    let groupAllowed = false;
+    let groupCheckFailed = false;
+    try {
+      groupAllowed = await isAllowedGroup(chatId);
+    } catch (err) {
+      groupCheckFailed = true;
+      logError('group_auth_redis_error', { chat_id: chatId, user_id: userId, action }, err);
+    }
+    if (!groupAllowed) {
+      logInfo('auth_denied', {
+        chat_id: chatId,
+        chat_type: chatType,
+        user_id: userId,
+        action,
+        reason: groupCheckFailed ? 'redis_error_checking_allowed_groups' : 'not_admin_and_chat_not_in_allowed_groups',
+      });
+      await sendMessage(chatId, 'No autorizado.');
+      return;
+    }
+  }
+
+  logInfo('auth_ok', { chat_id: chatId, chat_type: chatType, user_id: userId, via: isAdmin ? 'admin' : 'allowed_group', action });
+
+  switch (action) {
+    case 'ax':
+      await axCommand(chatId, userId, numArg);
+      break;
+    case 'bm':
+      await bmCommand(chatId, userId, numArg);
+      break;
     case 'start':
-      console.log(`command=start chat_id=${chatId} user_id=${userId}`);
       await startCommand(chatId, userId);
       break;
     case 'id':
@@ -373,9 +594,10 @@ export async function handleUpdate(update) {
       await countCommand(chatId, userId);
       break;
     case 'autor':
-      await autorCommand(chatId, userId, args);
+      await autorCommand(chatId, userId, argsText);
       break;
     default:
+      logInfo('unknown_command', { chat_id: chatId, user_id: userId, action, text: text.slice(0, 120) });
       break;
   }
 }

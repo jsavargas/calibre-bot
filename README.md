@@ -47,6 +47,8 @@ La escribe el script `upload_upstash.py` (en la carpeta del subidor):
   `fecha`, `chat_id`, `message_id`, `cover_message_id`).
 - `authors` — *Hash* `author_id` → `{ id, nombre, normalizado }` (sin acentos y en minúsculas).
 - `author:<author_id>:books` — *Set* de `message_id` de los libros de ese autor.
+- `allowed_groups` — *Set* mantenido por el bot con los `chat_id` de grupos autorizados
+  mediante `/addgroup` (lo escriben `/addgroup` y `/delgroup`).
 
 Los `/bm<message_id>` no suben archivos a Vercel: el bot usa `copyMessage` contra la
 API de Telegram, copiando primero la portada (`cover_message_id`, o `message_id - 1`
@@ -86,20 +88,33 @@ como respaldo) y después el EPUB desde el grupo original (`chat_id`).
 > hasta que vuelvas a llamar a `setWebhook`. Y si tienes un contenedor antiguo de
 > `bot.py` haciendo polling con el mismo token, detenlo.
 
-## Comandos
+## Comandos y permisos
 
-Todos requieren ser el usuario `ADMIN` (otros reciben `No autorizado.`).
+- El **`ADMIN`** puede usar el bot en cualquier chat (privado o grupo) y es el
+  **único** que puede añadir o quitar grupos autorizados.
+- Un **grupo autorizado** (tras ejecutar `/addgroup` en él) permite a **todos sus
+  miembros** usar los comandos de consulta y descarga de libros.
+- Cualquier otra persona fuera de esos grupos recibe `No autorizado.`.
 
-| Comando | Resultado |
-| --- | --- |
-| `/start` | Bienvenida y ayuda breve. |
-| `/id` | Chat ID y user ID. |
-| `/version` | Versión del bot (`0.0.0013`). |
-| `/count` | Cantidad de libros subidos a Telegram registrados en Upstash. |
-| `/autor` | Hasta 30 autores aleatorios con sus libros subidos. |
-| `/autor <texto>` | Filtra autores por texto (sin distinguir acentos ni mayúsculas). |
-| `/ax<id>` | Libros de ese autor (`id` numérico de autor) con su `/bm<message_id>`. |
-| `/bm<id>` | Copia la portada y el EPUB al chat actual (`id` = `message_id`). |
+| Comando | Quién | Resultado |
+| --- | --- | --- |
+| `/addgroup` | Solo `ADMIN`, dentro de un grupo | Guarda el `chat_id` del grupo en `allowed_groups` (Upstash) para que sus miembros consulten libros. |
+| `/delgroup` | Solo `ADMIN`, dentro de un grupo | Quita ese grupo de `allowed_groups` (deja de autorizar a sus miembros). |
+| `/start` | `ADMIN` o grupo autorizado | Bienvenida y ayuda breve. |
+| `/id` | `ADMIN` o grupo autorizado | Chat ID y user ID. |
+| `/version` | `ADMIN` o grupo autorizado | Versión del bot (`0.0.0014`). |
+| `/count` | `ADMIN` o grupo autorizado | Cantidad de libros subidos a Telegram registrados en Upstash. |
+| `/autor` | `ADMIN` o grupo autorizado | Hasta 30 autores aleatorios con sus libros subidos. |
+| `/autor <texto>` | `ADMIN` o grupo autorizado | Filtra autores por texto (sin distinguir acentos ni mayúsculas). |
+| `/ax<id>` | `ADMIN` o grupo autorizado | Libros de ese autor (`id` numérico de autor) con su `/bm<message_id>`. |
+| `/bm<id>` | `ADMIN` o grupo autorizado | Copia la portada y el EPUB al chat donde se ejecutó (`id` = `message_id`). |
+
+Requisitos para que `/addgroup` funcione bien en un grupo:
+1. El bot debe estar **dentro de ese grupo** y tener **permiso para enviar mensajes**
+   (si no puede enviar, no podrá ni responder ni copiar los EPUBs con `copyMessage`).
+2. En grupos el bot recibe igualmente todos los comandos que empiezan por `/` aunque
+   tenga activado el modo privacidad de BotFather. También acepta el formato con
+   mención (`/count@TuBot`, `/autor platon@TuBot`, `/bm123@TuBot`).
 
 ## Subir libros de prueba desde `library.db` a Upstash
 
@@ -113,6 +128,46 @@ python3 upload_upstash.py 10 --all   # los 10 primeros por orden de message_id
 
 Es idempotente: volver a ejecutarlo no duplica libros. Solo usa la librería estándar
 de Python.
+
+## Logs y diagnóstico en Vercel
+
+El bot escribe **una línea JSON por evento** (sin secretos: nunca registra `TOKEN`,
+`WEBHOOK_SECRET` ni tokens de Redis). Para verlos:
+
+1. Entra en tu proyecto en Vercel (`calibre-bot`) → pestaña **Logs** (o
+   **Observability → Logs**).
+2. Filtra por **Production** y manda un comando al bot. Puedes buscar por `event`
+   (por ejemplo `"telegram_api_error"` o `"auth_denied"`).
+
+Eventos principales:
+
+| `event` | Qué te dice |
+| --- | --- |
+| `webhook_post_received` | Llegó un `POST` a Vercel (`has_secret_config` y `has_secret_header` indican si hay secreto configurado y si vino en la cabecera). Si no aparece, Telegram no está llamando a Vercel. |
+| `webhook_unauthorized` | Devolvió `401`: `got_length` y `expected_length` (solo longitudes) ayudan a detectar `WEBHOOK_SECRET` mal copiado o `secret_token` distinto en `setWebhook`. |
+| `update_received` | Qué mensaje llegó: `chat_id`, `chat_type` (`private`/`group`/`supergroup`), `user_id` y `text`. |
+| `auth_denied` | Respondió `No autorizado.` y el `reason` exacto (`not_admin_and_chat_not_in_allowed_groups`, `only_admin_can_manage_groups`, `redis_error_checking_allowed_groups`). |
+| `auth_ok` | Entró autorizado y si fue `via: "admin"` o `via: "allowed_group"`. |
+| `addgroup_attempt` / `addgroup_ok` / `addgroup_rejected` | Flujo de `/addgroup` (`was_new: false` significa que ese grupo ya estaba en la lista). |
+| `delgroup_attempt` / `delgroup_ok` | Flujo de `/delgroup`. |
+| `autor_query` / `ax_query` / `command_ok` | Resultados de consulta (`shown`, `books`, `total`) y `db_ms` (latencia con Upstash en ms). `authors_filter_detail` muestra cuántos autores totales tiene el hash. |
+| `bm_start` / `bm_ok` | Qué libro (`message_id`), portada (`cover_id`) y de qué grupo origen (`source_chat_id`) está copiando y a qué `chat_id` destino. |
+| `bm_cover_failed_continue_with_epub` | No pudo copiar la portada, pero sigue e intenta mandar el EPUB (mirar `description` del error de Telegram en ese mismo evento o en `telegram_api_error`). |
+| `bm_epub_failed` | Falló la copia del EPUB (Telegram devuelve el motivo exacto en `description`). |
+| `telegram_api_error` | **Clave:** error devuelto por la API de Telegram (`description`, `telegram_error_code` y `parameters` —por ejemplo `retry_after` si da 429—). |
+| `telegram_network_error` | Timeout o fallo de red hablando con Telegram. |
+| `command_error` | Fallo leyendo Upstash (`step` indica qué consulta era) con `error` y `stack`. |
+| `group_auth_redis_error` | No pudo comprobar `allowed_groups` en Redis (por eso deniega por seguridad). |
+| `unknown_command` / `update_ignored` | Llegó un mensaje pero no es un comando reconocido (ej. `/ax 123` con espacio en vez de `/ax123`) o no tiene texto. |
+| `webhook_process_error` / `webhook_done` | Error global del update con `stack`, o fin correcto con `duration_ms` total. |
+
+Errores típicos de `telegram_api_error` (`description`):
+
+- `Forbidden: bot was blocked by the user`: el usuario tiene bloqueado al bot en privado (debe desbloquearlo o escribirle primero).
+- `Bad Request: chat not found`: el `chat_id` de destino no existe para el bot (bot no está en el grupo o `chat_id` mal).
+- `Forbidden: bot was kicked from the ... chat`: te expulsaron al bot del grupo origen de los EPUBs o del grupo autorizado; vuelve a meterlo.
+- `Bad Request: message to copy not found`: el mensaje EPUB o portada fue borrado en el grupo origen (o el `message_id` no es de ese chat).
+- `Forbidden: bot is not a member of the ... chat` / `not enough rights to send ...`: el bot no tiene permiso de enviar mensajes/copiar en ese grupo; dale permisos de administrador o permiso de escribir.
 
 ## Ejecución local (polling)
 
