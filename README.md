@@ -104,11 +104,12 @@ como respaldo) y después el EPUB desde el grupo original (`chat_id`).
 | `/events` | Solo `ADMIN` (cualquier chat) | Muestra por Telegram los últimos ~45 pasos/eventos guardados en Redis (`bot:events`), sin tener que entrar en Vercel. |
 | `/start` | `ADMIN` o grupo autorizado | Bienvenida y ayuda breve. |
 | `/id` | `ADMIN` o grupo autorizado | Chat ID y user ID. |
-| `/version` | `ADMIN` o grupo autorizado | Versión del bot (`0.0.0014`). |
+| `/version` | `ADMIN` o grupo autorizado | Versión del bot. |
 | `/count` | `ADMIN` o grupo autorizado | Cantidad de libros subidos a Telegram registrados en Upstash. |
 | `/autor` | `ADMIN` o grupo autorizado | Hasta 30 autores aleatorios con sus libros subidos. |
 | `/autor <texto>` | `ADMIN` o grupo autorizado | Filtra autores por texto (sin distinguir acentos ni mayúsculas). |
-| `/ax<id>` | `ADMIN` o grupo autorizado | Libros de ese autor (`id` numérico de autor) con su `/bm<message_id>`. |
+| `/ax<id>` | `ADMIN` o grupo autorizado | Libros de ese autor (`id` numérico de autor) con su `/bm<message_id>` y el enlace `/tdax<id>`. |
+| `/tdax<id>` | `ADMIN` o grupo autorizado | Descarga todos los libros de ese autor en el chat (envía la portada si existe y el EPUB, hasta 50 libros por comando, siguiendo el orden por título). |
 | `/bm<id>` | `ADMIN` o grupo autorizado | Copia la portada y el EPUB al chat donde se ejecutó (`id` = `message_id`). |
 
 Requisitos para que `/addgroup` funcione bien en un grupo:

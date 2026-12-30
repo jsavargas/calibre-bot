@@ -1,6 +1,6 @@
 import { Redis } from '@upstash/redis';
 
-export const BOT_VERSION = '0.0.0017';
+export const BOT_VERSION = '0.0.0018';
 export const AUTHOR_LIMIT = 30;
 export const MAX_REPLY_CHARS = 3800;
 
@@ -12,7 +12,7 @@ export const WELCOME_MESSAGE =
   'Usa /id para obtener el chat ID y tu user ID.\n' +
   'Usa /version para ver la versión.\n' +
   'Usa /count para ver cuántos EPUBs se subieron.\n' +
-  'Usa /autor para elegir un autor y /ax<id> para ver sus libros.\n' +
+  'Usa /autor para elegir un autor y /ax<id> para ver sus libros (/tdax<id> envía todos los del autor, hasta 50).\n' +
   'Usa /bm<id> para descargar la portada y el EPUB.\n' +
   'Admin: /addgroup (en un grupo), /delgroup, /diag y /events.';
 
@@ -383,7 +383,7 @@ export function formatAuthorList(header, authors) {
 }
 
 export function formatAuthorBooks(authorId, name, books) {
-  let text = `Seleccione un libro para descargar: /tdax${authorId} (TODO)`;
+  let text = `📚 ${name}\nDescargar todo: /tdax${authorId}\n`;
   for (let i = 0; i < books.length; i += 1) {
     const book = books[i];
     const titulo = book.titulo || '(sin título)';
@@ -429,6 +429,15 @@ function describeStep(command, step) {
     redis_SREM_allowed_groups_inicio: `Quitando el grupo de allowed_groups con SREM en Upstash`,
     redis_SREM_ok: `SREM en allowed_groups ejecutado en Upstash`,
     redis_SREM_error: `FALLÓ SREM allowed_groups en Upstash`,
+    redis_authorBooks_ok: `Libros del autor leídos desde Upstash`,
+    redis_authorBooks_error: `FALLÓ lectura de libros del autor en Upstash`,
+    datos_libro_ok: `Datos del libro localizados para copiar desde el grupo de origen`,
+    copy_cover_inicio: `Copiando portada del libro a Telegram (copyMessage)`,
+    copy_cover_ok: `Portada copiada correctamente`,
+    copy_cover_error_sigo_con_epub: `No se pudo copiar la portada; se continúa con el EPUB`,
+    copy_epub_inicio: `Copiando EPUB del libro a Telegram (copyMessage)`,
+    libro_sin_origen: `El libro no tiene origen de Telegram registrado; se omite`,
+    copy_error_sigo: `Error al copiar un libro; se continúa con los demás`,
   };
   return map[step] || `/${command}: paso ${step}`;
 }
@@ -635,6 +644,88 @@ async function axCommand(chatId, userId, authorId) {
     stepLog('ax', 'error', { chat_id: chatId, author_id: authorId }, err);
     await replyTracked('ax', chatId, 'No pude leer los libros del autor.');
   }
+}
+
+async function sendBookCopy(chatId, userId, book, command) {
+  const { chatId: groupChatId, messageId: storedId, titulo } = book;
+  const coverId = book.coverMessageId || (storedId > 1 ? storedId - 1 : null);
+  let coverOk = false;
+
+  stepLog(command, 'datos_libro_ok', {
+    chat_id: chatId,
+    source_chat_id: groupChatId,
+    message_id: storedId,
+    cover_id: coverId,
+    title: titulo,
+  });
+
+  if (coverId) {
+    try {
+      stepLog(command, 'copy_cover_inicio', { chat_id: chatId, cover_id: coverId });
+      await copyMessage(chatId, groupChatId, coverId);
+      coverOk = true;
+      stepLog(command, 'copy_cover_ok', { chat_id: chatId, cover_id: coverId });
+    } catch (err) {
+      stepLog(command, 'copy_cover_error_sigo_con_epub', { chat_id: chatId, cover_id: coverId }, err);
+    }
+  }
+
+  stepLog(command, 'copy_epub_inicio', { chat_id: chatId, message_id: storedId });
+  await copyMessage(chatId, groupChatId, storedId);
+  return { coverOk };
+}
+
+async function tdaxCommand(chatId, userId, authorId) {
+  const t0 = Date.now();
+  stepLog('tdax', 'inicio', { chat_id: chatId, user_id: userId, author_id: authorId });
+
+  let name;
+  let books;
+  try {
+    ({ name, books } = await authorBooks(authorId));
+    stepLog('tdax', 'redis_authorBooks_ok', { chat_id: chatId, books: books.length, ms: Date.now() - t0 });
+  } catch (err) {
+    stepLog('tdax', 'redis_authorBooks_error', { chat_id: chatId, author_id: authorId }, err);
+    await replyTracked('tdax', chatId, 'No pude leer los libros del autor.');
+    return;
+  }
+
+  if (name === null) {
+    await replyTracked('tdax', chatId, 'No encontré ese autor.');
+    return;
+  }
+  if (books.length === 0) {
+    await replyTracked('tdax', chatId, `${name} no tiene libros subidos.`);
+    return;
+  }
+
+  const total = books.length;
+  const maxSend = 50;
+  const toSend = books.slice(0, maxSend);
+  await replyTracked('tdax', chatId, `Enviando ${toSend.length} libro(s) de ${name}${total > maxSend ? ` (se limitó a ${maxSend} de ${total})` : ''}...`);
+
+  let sent = 0;
+  let failed = 0;
+  for (const b of toSend) {
+    try {
+      const book = await findBookByMessageId(b.messageId);
+      if (!book || book.messageId === null || book.chatId === null) {
+        stepLog('tdax', 'libro_sin_origen', { chat_id: chatId, message_id: b.messageId, title: b.titulo });
+        failed += 1;
+        continue;
+      }
+      await sendBookCopy(chatId, userId, book, 'tdax');
+      sent += 1;
+      // Pequeña pausa para no saturar la API de Telegram
+      await new Promise((r) => setTimeout(r, 350));
+    } catch (err) {
+      failed += 1;
+      stepLog('tdax', 'copy_error_sigo', { chat_id: chatId, message_id: b.messageId, title: b.titulo }, err);
+    }
+  }
+
+  stepLog('tdax', 'fin_ok', { chat_id: chatId, author_id: authorId, sent, failed, total: toSend.length, ms_total: Date.now() - t0 });
+  await replyTracked('tdax', chatId, `Listo: ${sent} libro(s) enviado(s) de ${name}${failed ? `, ${failed} con error` : ''}.`);
 }
 
 async function bmCommand(chatId, userId, messageId) {
@@ -949,12 +1040,16 @@ async function dispatchUpdate(update) {
   let argsText = '';
 
   const axMatch = /^\/ax(\d+)(?:@\w+)?(?:\s|$)/.exec(text);
+  const tdaxMatch = /^\/tdax(\d+)(?:@\w+)?(?:\s|$)/.exec(text);
   const bmMatch = /^\/bm(\d+)(?:@\w+)?(?:\s|$)/.exec(text);
   const cmdMatch = /^\/([A-Za-z0-9_]+)(?:@\w+)?(?:\s+([\s\S]*))?$/.exec(text);
 
   if (axMatch) {
     action = 'ax';
     numArg = Number(axMatch[1]);
+  } else if (tdaxMatch) {
+    action = 'tdax';
+    numArg = Number(tdaxMatch[1]);
   } else if (bmMatch) {
     action = 'bm';
     numArg = Number(bmMatch[1]);
@@ -1046,6 +1141,9 @@ async function dispatchUpdate(update) {
   switch (action) {
     case 'ax':
       await axCommand(chatId, userId, numArg);
+      break;
+    case 'tdax':
+      await tdaxCommand(chatId, userId, numArg);
       break;
     case 'bm':
       await bmCommand(chatId, userId, numArg);
