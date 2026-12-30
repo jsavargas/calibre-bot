@@ -888,6 +888,54 @@ async function countCommand(chatId, userId) {
   stepLog('count', 'fin', { chat_id: chatId, total, ms_total: Date.now() - t0 });
 }
 
+
+async function lastCommand(chatId, userId, argText) {
+  const t0 = Date.now();
+  stepLog('last', 'inicio', { chat_id: chatId, user_id: userId, arg: argText || null });
+  try {
+    stepLog('last', 'redis_books_ids_inicio', { chat_id: chatId });
+    const r = getRedis();
+    const allMidsStr = await r.smembers('books:ids');
+    let allMids = [];
+    if (allMidsStr && typeof allMidsStr === 'object') {
+      allMids = allMidsStr.filter((m) => m !== null && m !== undefined).map((m) => Number(m));
+    }
+    // Ordenar de mayor a menor (msj ID más alto = más reciente)
+    allMids.sort((a, b) => b - a);
+    const last30 = allMids.slice(0, 30);
+    stepLog('last', 'last30_selected', { chat_id: chatId, count: last30.length });
+
+    // Obtener detalles de cada libro
+    const rawBooks = await r.mget(...last30.map((m) => `book:${m}`));
+    const books = rawBooks
+      .filter((b) => b && typeof b === 'object' && b.message_id !== null && b.message_id !== undefined)
+      .map((b) => ({
+        messageId: b.message_id,
+        titulo: b.titulo || '(sin título)',
+        autor: b.autor || '',
+        calibreId: b.calibre_id !== null && b.calibre_id !== undefined ? Number(b.calibre_id) : 0,
+      }));
+    stepLog('last', 'last_books_fetched', { chat_id: chatId, found: books.length });
+
+    // Formatear respuesta
+    let text = `📚 Últimos ${books.length} libro(s) subido(s):\n`;
+    const MAX = 30;
+    for (let i = 0; i < books.length; i += 1) {
+      const b = books[i];
+      const candidate = `\n[${i + 1}] 📚 ${b.titulo} /bm${b.messageId}`;
+      if (text.length + candidate.length > 3800) {
+        text += '\n... (demás libros cortados)';
+        break;
+      }
+      text += candidate;
+    }
+    await replyTracked('last', chatId, text, {}, messageId);
+    stepLog('last', 'fin_ok', { chat_id: chatId, found: books.length, ms_total: Date.now() - t0 });
+  } catch (err) {
+    stepLog('last', 'error', { chat_id: chatId, arg: argText }, err);
+    await replyTracked('last', chatId, 'No pude obtener la lista de libros recientes.');
+  }
+}
 async function autorCommand(chatId, userId, query) {
   const t0 = Date.now();
   stepLog('autor', 'inicio', { chat_id: chatId, user_id: userId, query: query || null });
@@ -1558,6 +1606,9 @@ async function dispatchUpdate(update) {
       break;
     case 'count':
       await countCommand(chatId, userId);
+      break;
+    case 'last':
+      await lastCommand(chatId, userId, argsText);
       break;
     case 'autor':
       await autorCommand(chatId, userId, argsText);
