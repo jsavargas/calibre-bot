@@ -11,15 +11,21 @@ export const WELCOME_MESSAGE =
   '👋 ¡Hola! Bienvenido al bot de gestión de libros 📚\n\n' +
   'Soy tu asistente personal para organizar y descubrir libros electrónicos\n'
   'directamente desde Telegram.\n\n' +
-  '📖 ¿Qué puedo hacer por ti?\n\n' +
+  '📖 Este bot cuenta con una completa biblioteca de libros en formato EPUB\n' +
+  'para que puedas enviarlos a tus dispositivos.\n\n' +
+  '🔍 ¿Cómo puedo ayudarte?\n\n' +
   '🔹 Comandos principales:\n' +
+  '• /help — Muestra este mensaje de ayuda\n' +
   '• /id — Obtén tu Chat ID y User ID\n' +
   '• /version — Versión actual del bot\n' +
   '• /count — Cuenta total de EPUBs subidos\n' +
-  '• /autor — Elige un autor y /ax<id> para ver sus libros\n' +
+  '• /autor <nombre> — Busca libros por autor\n' +
   '• /title <título> — Busca un libro por su título\n' +
   '• /all <texto> — Busca por título o autor\n' +
-  '• /bm<id> — Descarga la portada y el EPUB de un libro\n\n' +
+  '• /bm<id> — Descarga portada y EPUB de un libro\n\n' +
+  '📚 Búsqueda por series:\n' +
+  '• /serie <nombre> — Busca una serie por nombre\n' +
+  '• /se <id> — Ver libros de una serie\n\n' +
   '🛡️ Comandos de administrador:\n' +
   '• /addgroup — Agrega el bot a un grupo de Telegram\n' +
   '• /delgroup — Elimina al bot de un grupo\n' +
