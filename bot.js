@@ -816,11 +816,11 @@ function permissionAdvice(p) {
  * Si no puede escribir en ese chat, avisa por privado al ADMIN con el motivo exacto
  * y el diagnóstico de permisos del bot en ese grupo.
  */
-async function replyTracked(command, chatId, text, extra = {}) {
+async function replyTracked(command, chatId, text, extra = {}, replyToMessageId = null) {
   const adminId = getAdminId();
   stepLog(command, 'telegram_sendMessage_inicio', { chat_id: chatId, chars: text.length, ...extra });
   try {
-    const sent = await sendMessage(chatId, text, { command, maxRetries: 2, deadlineMs: Date.now() + 45_000 });
+    const payload = { chat_id: chatId, text }; if (replyToMessageId) payload.reply_to_message_id = replyToMessageId; const sent = await sendMessage(chatId, text, { command, maxRetries: 2, deadlineMs: Date.now() + 45_000, reply_to_message_id: replyToMessageId });
     stepLog(command, 'telegram_sendMessage_ok', {
       chat_id: chatId,
       sent_message_id: sent?.message_id,
@@ -921,16 +921,16 @@ async function titleCommand(chatId, userId, query) {
       ms: Date.now() - t0,
     });
     if (books.length === 0) {
-      await replyTracked('title', chatId, q ? `No se encontraron resultados para '${q}'.` : 'No se encontraron resultados.');
+      await replyTracked('title', chatId, q ? `No se encontraron resultados para '${q}'.` : 'No se encontraron resultados.', {}, messageId);
       return;
     }
     const header = q
       ? `Seleccione un libro para descargar (${q}):\n`
       : 'Seleccione un libro aleatorio para descargar:\n';
-    await replyTracked('title', chatId, formatBookResults(header, books));
+    await replyTracked('title', chatId, formatBookResults(header, books), {}, messageId);
   } catch (err) {
     stepLog('title', 'error', { chat_id: chatId, query: q }, err);
-    await replyTracked('title', chatId, 'No pude buscar libros por título.');
+    await replyTracked('title', chatId, 'No pude buscar libros por título.', {}, messageId);
   }
 }
 
@@ -948,16 +948,16 @@ async function allCommand(chatId, userId, query) {
       ms: Date.now() - t0,
     });
     if (books.length === 0) {
-      await replyTracked('all', chatId, q ? `No se encontraron resultados para '${q}'.` : 'No se encontraron resultados.');
+      await replyTracked('all', chatId, q ? `No se encontraron resultados para '${q}'.` : 'No se encontraron resultados.', {}, messageId);
       return;
     }
     const header = q
       ? `Seleccione un libro para descargar (${q}):\n`
       : 'Seleccione un libro aleatorio para descargar:\n';
-    await replyTracked('all', chatId, formatBookResults(header, books));
+    await replyTracked('all', chatId, formatBookResults(header, books), {}, messageId);
   } catch (err) {
     stepLog('all', 'error', { chat_id: chatId, query: q }, err);
-    await replyTracked('all', chatId, 'No pude hacer la búsqueda.');
+    await replyTracked('all', chatId, 'No pude hacer la búsqueda.', {}, messageId);
   }
 }
 
