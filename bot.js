@@ -1615,10 +1615,10 @@ async function dispatchUpdate(update) {
       await autorCommand(chatId, userId, argsText);
       break;
     case 'title':
-      await titleCommand(chatId, userId, argsText);
+      await titleCommand(chatId, userId, argsText, messageId);
       break;
     case 'all':
-      await allCommand(chatId, userId, argsText);
+      await allCommand(chatId, userId, argsText, messageId);
       break;
     default:
       logInfo('unknown_command', { chat_id: chatId, user_id: userId, action, text: text.slice(0, 120) });
