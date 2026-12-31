@@ -1,6 +1,6 @@
 import { Redis } from '@upstash/redis';
 
-export const BOT_VERSION = '1.0.3';
+export const BOT_VERSION = '1.0.4';
 export const AUTHOR_LIMIT = 30;
 export const MAX_REPLY_CHARS = 3800;
 
@@ -445,6 +445,122 @@ export async function authorBooks(authorId) {
     return a.calibreId - b.calibreId;
   });
   return { name: author.nombre, books };
+}
+
+// ---------------------------------------------------------------------------
+// Series (índice en Upstash: Hash `series` + Set `series:{id}:books`)
+// ---------------------------------------------------------------------------
+
+export function seriesIdFromName(name) {
+  const norm = normalizeAuthor(name).trim();
+  let h = 5381;
+  for (let i = 0; i < norm.length; i += 1) {
+    h = ((h << 5) + h) ^ norm.charCodeAt(i);
+    h |= 0;
+  }
+  const id = h >>> 0;
+  return id === 0 ? 1 : id;
+}
+
+async function attachSeriesTotals(series) {
+  if (series.length === 0) return [];
+  const p = getRedis().pipeline();
+  for (const s of series) p.scard(`series:${s.id}:books`);
+  const counts = await p.exec();
+  return series.map((s, i) => ({
+    id: Number(s.id),
+    nombre: s.nombre,
+    normalizado: s.normalizado,
+    total: Number(counts[i] || 0),
+  }));
+}
+
+export async function listSeries(query = null, limit = AUTHOR_LIMIT) {
+  const r = getRedis();
+  let selected = [];
+
+  if (query) {
+    const tokens = [...new Set(normalizeAuthor(query).match(/[\p{L}\p{N}_]+/gu) || [])].sort();
+    if (tokens.length === 0) return [];
+    const all = (await r.hgetall('series')) || {};
+    selected = Object.values(all)
+      .filter((s) => s && typeof s === 'object' && tokens.every((t) => String(s.normalizado || '').includes(t)))
+      .sort((a, b) => (a.normalizado < b.normalizado ? -1 : a.normalizado > b.normalizado ? 1 : 0))
+      .slice(0, limit);
+  } else {
+    const fields = await r.hrandfield('series', limit);
+    const list = Array.isArray(fields) ? fields : fields ? [fields] : [];
+    if (list.length > 0) {
+      const p = r.pipeline();
+      for (const f of list) p.hget('series', String(f));
+      const results = await p.exec();
+      selected = results
+        .filter((s) => s && typeof s === 'object')
+        .sort((a, b) => (a.normalizado < b.normalizado ? -1 : a.normalizado > b.normalizado ? 1 : 0));
+    }
+  }
+
+  return attachSeriesTotals(selected);
+}
+
+export async function seriesBooks(seriesId) {
+  const r = getRedis();
+  const serie = await r.hget('series', String(seriesId));
+  if (!serie || typeof serie !== 'object') return { name: null, books: [] };
+
+  const mids = await r.smembers(`series:${seriesId}:books`);
+  if (!mids || mids.length === 0) return { name: serie.nombre, books: [] };
+
+  const raw = await r.mget(mids.map((m) => `book:${m}`));
+  const books = raw
+    .filter((b) => b && typeof b === 'object')
+    .map((b) => ({
+      calibreId: Number(b.calibre_id),
+      titulo: b.titulo,
+      autor: b.autor,
+      serie: b.serie,
+      fecha: b.fecha,
+      messageId: b.message_id !== null && b.message_id !== undefined ? Number(b.message_id) : null,
+    }));
+
+  books.sort((a, b) => {
+    const na = normalizeAuthor(a.titulo || '');
+    const nb = normalizeAuthor(b.titulo || '');
+    if (na < nb) return -1;
+    if (na > nb) return 1;
+    return a.calibreId - b.calibreId;
+  });
+  return { name: serie.nombre, books };
+}
+
+export function formatSeriesList(header, series) {
+  let text = header;
+  for (let i = 0; i < series.length; i += 1) {
+    const s = series[i];
+    const candidate = `\n[${i + 1}] 📚 ${s.nombre} (${s.total}) /se${s.id}`;
+    if (text.length + candidate.length > MAX_REPLY_CHARS) {
+      text += '\n... (recortado)';
+      break;
+    }
+    text += candidate;
+  }
+  return text;
+}
+
+export function formatSeriesBooks(seriesId, name, books) {
+  let text = `📚 Serie: ${name}\n`;
+  for (let i = 0; i < books.length; i += 1) {
+    const book = books[i];
+    const titulo = book.titulo || '(sin título)';
+    const autor = book.autor ? ` - ${book.autor}` : '';
+    const candidate = `\n[${i + 1}] 📚 ${titulo}${autor} /bm${book.messageId}`;
+    if (text.length + candidate.length > MAX_REPLY_CHARS) {
+      text += '\n... (recortado)';
+      break;
+    }
+    text += candidate;
+  }
+  return text;
 }
 
 export const TITLE_WORD_PREFIX = 'title:w:';
@@ -1037,6 +1153,43 @@ async function axCommand(chatId, userId, authorId) {
   }
 }
 
+async function serieCommand(chatId, userId, query) {
+  const t0 = Date.now();
+  stepLog('serie', 'inicio', { chat_id: chatId, user_id: userId, query: query || null });
+  try {
+    const series = await listSeries(query || null);
+    stepLog('serie', 'redis_listSeries_ok', { chat_id: chatId, shown: series.length, ms: Date.now() - t0 });
+    if (series.length === 0) {
+      await replyTracked('serie', chatId, query ? `No encontré series para '${query}'.` : 'No hay series registradas todavía. Ejecuta la indexación de series en Upstash.');
+      return;
+    }
+    const header = query ? `Seleccione una Serie (${query}):` : 'Seleccione una Serie:';
+    await replyTracked('serie', chatId, formatSeriesList(header, series));
+  } catch (err) {
+    stepLog('serie', 'error', { chat_id: chatId, query }, err);
+    await replyTracked('serie', chatId, 'No pude leer las series.');
+  }
+}
+
+async function seCommand(chatId, userId, seriesId) {
+  const t0 = Date.now();
+  stepLog('se', 'inicio', { chat_id: chatId, user_id: userId, series_id: seriesId });
+  try {
+    const { name, books } = await seriesBooks(seriesId);
+    stepLog('se', 'redis_seriesBooks_ok', { chat_id: chatId, books: books.length, ms: Date.now() - t0 });
+    if (name === null) {
+      await replyTracked('se', chatId, 'No encontré esa serie. Asegúrate de haber indexado series en Upstash.');
+    } else if (books.length === 0) {
+      await replyTracked('se', chatId, `${name} no tiene libros subidos.`);
+    } else {
+      await replyTracked('se', chatId, formatSeriesBooks(seriesId, name, books));
+    }
+  } catch (err) {
+    stepLog('se', 'error', { chat_id: chatId, series_id: seriesId }, err);
+    await replyTracked('se', chatId, 'No pude leer los libros de la serie.');
+  }
+}
+
 async function sendBookCopy(chatId, userId, book, command, pacer = null, deadlineMs = null) {
   const { chatId: groupChatId, messageId: storedId, titulo } = book;
   const coverId = book.coverMessageId || (storedId > 1 ? storedId - 1 : null);
@@ -1494,6 +1647,7 @@ async function dispatchUpdate(update) {
 
   const axMatch = /^\/ax(\d+)(?:@\w+)?(?:\s|$)/.exec(text);
   const tdaxMatch = /^\/tdax(\d+)(?:@\w+)?(?:\s|$)/.exec(text);
+  const seMatch = /^\/se(\d+)(?:@\w+)?(?:\s|$)/.exec(text);
   const bmMatch = /^\/bm(\d+)(?:@\w+)?(?:\s|$)/.exec(text);
   const cmdMatch = /^\/([A-Za-z0-9_]+)(?:@\w+)?(?:\s+([\s\S]*))?$/.exec(text);
 
@@ -1504,6 +1658,9 @@ async function dispatchUpdate(update) {
     action = 'tdax';
     numArg = Number(tdaxMatch[1]);
     argsText = text.slice(tdaxMatch[0].length).trim();
+  } else if (seMatch) {
+    action = 'se';
+    numArg = Number(seMatch[1]);
   } else if (bmMatch) {
     action = 'bm';
     numArg = Number(bmMatch[1]);
@@ -1631,10 +1788,11 @@ async function dispatchUpdate(update) {
       await allCommand(chatId, userId, argsText, messageId);
       break;
     case 'serie':
+    case 'series':
       await serieCommand(chatId, userId, argsText);
       break;
     case 'se':
-      await seCommand(chatId, userId, argsText);
+      await seCommand(chatId, userId, numArg);
       break;
     default:
       logInfo('unknown_command', { chat_id: chatId, user_id: userId, action, text: text.slice(0, 120) });
@@ -1654,95 +1812,3 @@ export async function handleUpdate(update) {
   }
 }
 
-// Comandos de series
-async function serieCommand(chatId, userId, argsText) {
-  const r = getRedis();
-  
-  try {
-    // Obtener todos los IDs de libros
-    const allIds = await r.smembers('books:ids');
-    
-    // Collect all series from books
-    const seriesMap = new Map(); // serie -> Set of book IDs
-    
-    for (const bookId of allIds) {
-      const bookData = await r.hget(`book:${bookId}`, 'serie');
-      const titulo = await r.hget(`book:${bookId}`, 'titulo') || 'Sin título';
-      if (bookData && bookData.trim()) {
-        const serieName = bookData.trim();
-        if (!seriesMap.has(serieName)) {
-          seriesMap.set(serieName, []);
-        }
-        seriesMap.get(serieName).push({ id: bookId, titulo });
-      }
-    }
-    
-    // Convertir a array y seleccionar máximo 30 al azar
-    const seriesArray = Array.from(seriesMap.entries());
-    
-    // Si hay más de 30 series, seleccionar 30 al azar
-    if (seriesArray.length > 30) {
-      // Barajar y tomar las primeras 30
-      for (let i = seriesArray.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [seriesArray[i], seriesArray[j]] = [seriesArray[j], seriesArray[i]];
-      }
-      seriesArray.length = 30;
-    }
-    
-    // Formatear respuesta
-    let response = '📚 Series al azar (máximo 30):\n\n';
-    
-    seriesArray.forEach(([serieName, books], index) => {
-      response += `${index + 1}. ${serieName}\n`;
-      // Mostrar hasta 2 libros por serie para no saturar
-      const displayBooks = books.slice(0, 2).map(b => `   • /bm${b.id} ${b.titulo}`).join('\n');
-      if (displayBooks) {
-        response += displayBooks + '\n';
-      }
-    });
-    
-    response += `\nTotal de series en la base: ${seriesArray.length}`;
-    
-    await replyTracked('serie', chatId, response);
-    
-  } catch (err) {
-    console.error('Error en serieCommand:', err);
-    await replyTracked('serie', chatId, `❌ Error al mostrar series al azar: ${err.message}`);
-  }
-}
-
-async function seCommand(chatId, userId, argsText) {
-  const seriesFilter = argsText || '';
-  const r = getRedis();
-  
-  try {
-    const allIds = await r.smembers('books:ids');
-    const matchingBooks = [];
-    
-    // Buscar libros que tengan la serie especificada
-    for (const bookId of allIds) {
-      const bookData = await r.hget(`book:${bookId}`, 'serie');
-      const titulo = await r.hget(`book:${bookId}`, 'titulo') || 'Sin título';
-      if (bookData) {
-        // Si hay un filtro de serie, verificar coincidencia exacta o parcial
-        if (!seriesFilter || bookData.toLowerCase().includes(seriesFilter.toLowerCase())) {
-          matchingBooks.push({ id: bookId, titulo });
-        }
-      }
-    }
-    
-    // Limitar resultados
-    const limitedBooks = matchingBooks.slice(0, 10);
-    
-    if (limitedBooks.length > 0) {
-      const booksListText = limitedBooks.map((b, i) => `• ${b.titulo} /bm${b.id}`).join('\n');
-      await replyTracked('se', chatId, `📖 Libros de serie "${seriesFilter || 'buscada'}" (mostrando hasta 10):\n${booksListText}\n\nTotal: ${matchingBooks.length} libros`);
-    } else {
-      await replyTracked('se', chatId, `� No se encontraron libros para la serie "${seriesFilter}"`);
-    }
-  } catch (err) {
-    console.error('Error en seCommand:', err);
-    await replyTracked('se', chatId, `❌ Error al buscar libros de serie: ${err.message}`);
-  }
-}
