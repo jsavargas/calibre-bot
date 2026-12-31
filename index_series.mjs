@@ -43,11 +43,10 @@ const mids = (await r.smembers('books:ids')).map(String);
 console.log(`Libros en books:ids: ${mids.length}`);
 
 const seriesMap = new Map();
-for (let i = 0; i < mids.length; i += 100) {
-  const chunk = mids.slice(i, i + 100);
-  const p = r.pipeline();
-  for (const mid of chunk) p.get(`book:${mid}`);
-  const books = await p.exec();
+for (let i = 0; i < mids.length; i += 500) {
+  // 1 MGET por 500 libros en vez de 500 GET (Upstash factura cada comando)
+  const chunk = mids.slice(i, i + 500);
+  const books = await r.mget(...chunk.map((m) => `book:${m}`));
   for (let j = 0; j < books.length; j += 1) {
     const b = books[j];
     const mid = chunk[j];
@@ -66,25 +65,28 @@ for (let i = 0; i < mids.length; i += 100) {
 
 console.log(`Series distintas: ${seriesMap.size}`);
 
-// Limpia índice previo
+// Limpia índice previo (DEL agrupado: 1 comando por 500 claves)
 const oldIds = (await r.smembers('series:all')) || [];
 if (oldIds.length > 0) {
-  const p = r.pipeline();
-  for (const id of oldIds) p.del(`series:${id}:books`);
-  p.del('series');
-  p.del('series:all');
-  await p.exec();
+  const delKeys = [...oldIds.map((id) => `series:${id}:books`), 'series', 'series:all'];
+  for (let i = 0; i < delKeys.length; i += 500) {
+    await r.del(...delKeys.slice(i, i + 500));
+  }
   console.log(`Índice previo limpiado (${oldIds.length} series).`);
 }
 
-// Sube nuevo índice en lotes
+// Sube nuevo índice en lotes (HSET multi-campo y SADD agrupado)
 const entries = [...seriesMap.values()];
 for (let i = 0; i < entries.length; i += 200) {
   const chunk = entries.slice(i, i + 200);
   const p = r.pipeline();
+  const fields = {};
   for (const s of chunk) {
-    p.hset('series', { [String(s.id)]: { id: s.id, nombre: s.nombre, normalizado: s.normalizado } });
-    p.sadd('series:all', String(s.id));
+    fields[String(s.id)] = { id: s.id, nombre: s.nombre, normalizado: s.normalizado };
+  }
+  p.hset('series', fields);
+  p.sadd('series:all', ...chunk.map((s) => String(s.id)));
+  for (const s of chunk) {
     if (s.mids.length > 0) p.sadd(`series:${s.id}:books`, ...s.mids.map(String));
   }
   await p.exec();
