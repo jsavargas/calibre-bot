@@ -1,6 +1,6 @@
 import { Redis } from '@upstash/redis';
 
-export const BOT_VERSION = '1.0.4';
+export const BOT_VERSION = '1.0.5';
 export const AUTHOR_LIMIT = 30;
 export const MAX_REPLY_CHARS = 3800;
 
@@ -514,16 +514,25 @@ export async function seriesBooks(seriesId) {
   const raw = await r.mget(mids.map((m) => `book:${m}`));
   const books = raw
     .filter((b) => b && typeof b === 'object')
-    .map((b) => ({
-      calibreId: Number(b.calibre_id),
-      titulo: b.titulo,
-      autor: b.autor,
-      serie: b.serie,
-      fecha: b.fecha,
-      messageId: b.message_id !== null && b.message_id !== undefined ? Number(b.message_id) : null,
-    }));
+    .map((b) => {
+      const idx = Number(b.series_index);
+      return {
+        calibreId: Number(b.calibre_id),
+        titulo: b.titulo,
+        autor: b.autor,
+        serie: b.serie,
+        seriesIndex: Number.isFinite(idx) && idx > 0 ? idx : null,
+        fecha: b.fecha,
+        messageId: b.message_id !== null && b.message_id !== undefined ? Number(b.message_id) : null,
+      };
+    });
 
   books.sort((a, b) => {
+    if (a.seriesIndex !== null || b.seriesIndex !== null) {
+      if (a.seriesIndex === null) return 1;
+      if (b.seriesIndex === null) return -1;
+      if (a.seriesIndex !== b.seriesIndex) return a.seriesIndex - b.seriesIndex;
+    }
     const na = normalizeAuthor(a.titulo || '');
     const nb = normalizeAuthor(b.titulo || '');
     if (na < nb) return -1;
@@ -553,7 +562,8 @@ export function formatSeriesBooks(seriesId, name, books) {
     const book = books[i];
     const titulo = book.titulo || '(sin título)';
     const autor = book.autor ? ` - ${book.autor}` : '';
-    const candidate = `\n[${i + 1}] 📚 ${titulo}${autor} /bm${book.messageId}`;
+    const idx = book.seriesIndex !== null && book.seriesIndex !== undefined ? `#${book.seriesIndex} ` : '';
+    const candidate = `\n[${i + 1}] 📚 ${idx}${titulo}${autor} /bm${book.messageId}`;
     if (text.length + candidate.length > MAX_REPLY_CHARS) {
       text += '\n... (recortado)';
       break;
