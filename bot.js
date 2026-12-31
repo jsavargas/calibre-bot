@@ -378,14 +378,20 @@ export async function findBookByMessageId(messageId) {
 
 async function attachAuthorTotals(authors) {
   if (authors.length === 0) return [];
-  const p = getRedis().pipeline();
-  for (const a of authors) p.scard(`author:${a.id}:books`);
-  const counts = await p.exec();
-  return authors.map((a, i) => ({
+  const missing = authors.filter((a) => a && a.total === undefined);
+  const counts = missing.length > 0
+    ? await (async () => {
+      const p = getRedis().pipeline();
+      for (const a of missing) p.scard(`author:${a.id}:books`);
+      return p.exec();
+    })()
+    : [];
+  const byId = new Map(missing.map((a, i) => [Number(a.id), Number(counts[i] || 0)]));
+  return authors.map((a) => ({
     id: Number(a.id),
     nombre: a.nombre,
     normalizado: a.normalizado,
-    total: Number(counts[i] || 0),
+    total: a.total !== undefined ? Number(a.total || 0) : (byId.get(Number(a.id)) ?? 0),
   }));
 }
 
@@ -406,10 +412,10 @@ export async function listAuthors(query = null, limit = AUTHOR_LIMIT) {
     const fields = await r.hrandfield('authors', limit);
     const list = Array.isArray(fields) ? fields : fields ? [fields] : [];
     if (list.length > 0) {
-      const p = r.pipeline();
-      for (const f of list) p.hget('authors', String(f));
-      const results = await p.exec();
-      selected = results
+      // 1 HMGET en vez de 30 HGET (1 comando vs 30)
+      const results = await r.hmget('authors', ...list.map(String));
+      const arr = Array.isArray(results) ? results : list.map((_, i) => results?.[i]);
+      selected = arr
         .filter((a) => a && typeof a === 'object')
         .sort((a, b) => (a.normalizado < b.normalizado ? -1 : a.normalizado > b.normalizado ? 1 : 0));
     }
@@ -464,14 +470,20 @@ export function seriesIdFromName(name) {
 
 async function attachSeriesTotals(series) {
   if (series.length === 0) return [];
-  const p = getRedis().pipeline();
-  for (const s of series) p.scard(`series:${s.id}:books`);
-  const counts = await p.exec();
-  return series.map((s, i) => ({
+  const missing = series.filter((s) => s && s.total === undefined);
+  const counts = missing.length > 0
+    ? await (async () => {
+      const p = getRedis().pipeline();
+      for (const s of missing) p.scard(`series:${s.id}:books`);
+      return p.exec();
+    })()
+    : [];
+  const byId = new Map(missing.map((s, i) => [Number(s.id), Number(counts[i] || 0)]));
+  return series.map((s) => ({
     id: Number(s.id),
     nombre: s.nombre,
     normalizado: s.normalizado,
-    total: Number(counts[i] || 0),
+    total: s.total !== undefined ? Number(s.total || 0) : (byId.get(Number(s.id)) ?? 0),
   }));
 }
 
@@ -491,10 +503,10 @@ export async function listSeries(query = null, limit = AUTHOR_LIMIT) {
     const fields = await r.hrandfield('series', limit);
     const list = Array.isArray(fields) ? fields : fields ? [fields] : [];
     if (list.length > 0) {
-      const p = r.pipeline();
-      for (const f of list) p.hget('series', String(f));
-      const results = await p.exec();
-      selected = results
+      // 1 HMGET en vez de 30 HGET (1 comando vs 30)
+      const results = await r.hmget('series', ...list.map(String));
+      const arr = Array.isArray(results) ? results : list.map((_, i) => results?.[i]);
+      selected = arr
         .filter((s) => s && typeof s === 'object')
         .sort((a, b) => (a.normalizado < b.normalizado ? -1 : a.normalizado > b.normalizado ? 1 : 0));
     }
