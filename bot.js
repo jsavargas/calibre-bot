@@ -265,8 +265,9 @@ function getRetryAfterSeconds(err) {
 }
 
 /**
- * Llama a Telegram y, si recibe 429 (Too Many Requests / retry after N),
- * espera N segundos (+1 s de margen) y reintenta automáticamente.
+ * Llama a Telegram y reintenta ante fallos transitorios:
+ * - 429 (Too Many Requests / retry after N): espera N+1 s y reintenta.
+ * - Error de red/timeout (fetch failed, sin errorCode de Telegram): espera 1 s y reintenta.
  * Si la espera superaría deadlineMs (presupuesto de tiempo de la función serverless),
  * aborta con err.deadlineExceeded = true para que el lote termine limpio.
  */
@@ -278,20 +279,23 @@ async function callTelegramWithRetry(method, payload, opts = {}) {
     } catch (err) {
       const retryAfter = getRetryAfterSeconds(err);
       const isRateLimit = err?.errorCode === 429 || retryAfter !== null;
-      if (!isRateLimit || attempt >= maxRetries) throw err;
+      const isNetworkError = !isRateLimit && err?.errorCode === undefined;
+      const shouldRetry = (isRateLimit || isNetworkError) && attempt < maxRetries;
+      if (!shouldRetry) throw err;
 
-      const waitSec = Math.min(Math.max(retryAfter || 3, 1) + 1, 65);
+      const waitSec = isRateLimit ? Math.min(Math.max(retryAfter || 3, 1) + 1, 65) : 1;
       const waitMs = waitSec * 1000;
       if (deadlineMs !== null && Date.now() + waitMs > deadlineMs) {
         err.deadlineExceeded = true;
         throw err;
       }
 
-      stepLog(command, 'telegram_rate_limit_wait', {
+      stepLog(command, isRateLimit ? 'telegram_rate_limit_wait' : 'telegram_retry_wait', {
         chat_id: payload?.chat_id,
         method,
-        retry_after: retryAfter || waitSec,
+        retry_after: waitSec,
         intento: `${attempt + 1}/${maxRetries}`,
+        reason: isRateLimit ? 'rate_limit' : 'network_error',
       });
       await sleep(waitMs);
     }
@@ -299,7 +303,9 @@ async function callTelegramWithRetry(method, payload, opts = {}) {
 }
 
 export function sendMessage(chatId, text, opts = {}) {
-  return callTelegramWithRetry('sendMessage', { chat_id: chatId, text }, opts);
+  const payload = { chat_id: chatId, text };
+  if (opts.reply_to_message_id) payload.reply_to_message_id = opts.reply_to_message_id;
+  return callTelegramWithRetry('sendMessage', payload, opts);
 }
 
 function copyMessage(targetChatId, fromChatId, messageId, opts = {}) {
@@ -967,7 +973,12 @@ async function replyTracked(command, chatId, text, extra = {}, replyToMessageId 
   const adminId = getAdminId();
   stepLog(command, 'telegram_sendMessage_inicio', { chat_id: chatId, chars: text.length, ...extra });
   try {
-    const payload = { chat_id: chatId, text }; if (replyToMessageId) payload.reply_to_message_id = replyToMessageId; const sent = await sendMessage(chatId, text, { command, maxRetries: 2, deadlineMs: Date.now() + 45_000, reply_to_message_id: replyToMessageId });
+    const sent = await sendMessage(chatId, text, {
+      command,
+      maxRetries: 2,
+      deadlineMs: Date.now() + 45_000,
+      reply_to_message_id: replyToMessageId,
+    });
     stepLog(command, 'telegram_sendMessage_ok', {
       chat_id: chatId,
       sent_message_id: sent?.message_id,
